@@ -45,3 +45,32 @@ class WindowsDesktop:
         if result.returncode == 4:
             return Delivery.BLOCKED_BEFORE_SEND
         return Delivery.UNCERTAIN
+
+
+def main() -> int:
+    """Probe native conversation identity without filling or sending a prompt."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("conversation_url")
+    args = parser.parse_args()
+    if not WINDOWS:
+        print("This read-only check requires the code laptop's Windows session.")
+        return 1
+    try:
+        result = WindowsDesktop(lambda _: "").inspect(args.conversation_url)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"Conversation check could not run: {exc}")
+        return 1
+    if result == Delivery.SUBMITTED:
+        print("Verified the exact active ChatGPT conversation. No message was sent.")
+        return 0
+    if result == Delivery.UNCERTAIN:
+        print("Conversation inspection did not finish. No message was sent.")
+    else:
+        print("The exact active conversation URL could not be verified. No message was sent.")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

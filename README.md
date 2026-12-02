@@ -193,3 +193,10 @@ Still pending are embedded Canvas worker views, GitHub health and test
 telemetry, roadmap and defect tracking, and the Change Supervisor form.
 Keep these in the three-project acceptance checklist and add verified data
 sources before showing those fields.
+
+### Read-only Windows conversation check
+
+From an extracted pilot package, `Inspect-Chat.cmd "<private-conversation-url>"`
+checks whether the signed-in native app exposes that exact conversation URL.
+Switch to the conversation within five seconds. The check reads no project
+config, writes no project state, and sends no message. Use a sandbox chat.
