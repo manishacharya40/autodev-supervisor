@@ -1,0 +1,352 @@
+"""Persist project-scoped reviews and serialize access to an interactive adapter."""
+
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+import os
+from pathlib import Path
+import re
+import sqlite3
+from typing import Protocol
+from uuid import UUID, uuid4
+
+CONVERSATION = re.compile(r"https://chatgpt\.com(?P<project>/g/g-p-[A-Za-z0-9-]+)?/c/(?P<id>[0-9a-f-]{36})")
+REPOSITORY = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+class Delivery(StrEnum):
+    SUBMITTED = "submitted"
+    BLOCKED_BEFORE_SEND = "blocked"
+    UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class Review:
+    request_id: str
+    project_id: str
+    task_id: str
+    repository: str
+    evidence_commit: str
+    conversation_url: str
+    generation: int
+    receipt_source: str
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """An observation from an authenticated receipt reader, with provenance."""
+
+    review: Review
+    source: str
+    receipt_id: str
+    verdict: str
+
+
+@dataclass(frozen=True)
+class Handover:
+    project_id: str
+    next_generation: int
+    conversation_url: str
+    snapshot_digest: str
+    challenge: str
+    receipt_source: str
+
+
+class ReviewTransport(Protocol):
+    def submit(self, review: Review) -> Delivery:
+        """Verify the exact active conversation immediately before any send."""
+
+
+@contextmanager
+def desktop_lock(path: Path) -> Iterator[None]:
+    """An OS-owned lock releases even when the adapter process crashes."""
+    with path.open("a+b") as stream:
+        if os.fstat(stream.fileno()).st_size == 0:
+            stream.write(b"0")
+            stream.flush()
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def conversation_identity(url: str) -> tuple[str | None, str]:
+    match = CONVERSATION.fullmatch(url)
+    if match is None:
+        raise ValueError("A private ChatGPT conversation URL is required")
+    identifier = match["id"]
+    if str(UUID(identifier)) != identifier:
+        raise ValueError("Conversation identifier must be a canonical UUID")
+    return match["project"], identifier
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    conversation_url TEXT NOT NULL,
+    conversation_id TEXT NOT NULL UNIQUE,
+    receipt_source TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    paused INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    task_id TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    evidence_commit TEXT NOT NULL,
+    conversation_url TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    receipt_source TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'submitted', 'blocked', 'uncertain', 'reviewed')),
+    receipt_id TEXT,
+    verdict TEXT,
+    UNIQUE(project_id, task_id),
+    UNIQUE(receipt_source, receipt_id)
+);
+CREATE TABLE IF NOT EXISTS handovers (
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    generation INTEGER NOT NULL,
+    outgoing_id TEXT NOT NULL,
+    conversation_url TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    snapshot_digest TEXT NOT NULL,
+    challenge TEXT NOT NULL UNIQUE,
+    receipt_source TEXT NOT NULL,
+    activated_at TEXT,
+    PRIMARY KEY(project_id, generation)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_handover_per_project
+    ON handovers(project_id) WHERE activated_at IS NULL;
+CREATE TABLE IF NOT EXISTS events (
+    sequence INTEGER PRIMARY KEY,
+    recorded_at TEXT NOT NULL,
+    request_id TEXT NOT NULL REFERENCES reviews(request_id),
+    state TEXT NOT NULL
+);
+"""
+
+
+class ReviewRouter:
+    def __init__(self, database: Path):
+        self.database = Path(database).resolve()
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        self.lock_path = self.database.with_suffix(".desktop.lock")
+        with closing(sqlite3.connect(self.database, timeout=10)) as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.database, timeout=10)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+
+    def register(self, project_id: str, name: str, repository: str, conversation_url: str,
+                 receipt_source: str) -> None:
+        if not TASK.fullmatch(project_id) or not name.strip() or not receipt_source.strip():
+            raise ValueError("Project identity, name and trusted receipt source are required")
+        if not REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
+            raise ValueError("GitHub repository must have owner/name format")
+        _, conversation_id = conversation_identity(conversation_url)
+        with self.transaction() as db:
+            self._check_unused_conversation(db, conversation_id)
+            db.execute(
+                "INSERT INTO projects (project_id,name,repository,conversation_url,conversation_id,receipt_source) "
+                "VALUES (?,?,?,?,?,?)",
+                (project_id, name, repository.lower(), conversation_url, conversation_id, receipt_source),
+            )
+
+    def enqueue(self, project_id: str, task_id: str, repository: str, evidence_commit: str) -> Review:
+        if not TASK.fullmatch(task_id) or not COMMIT.fullmatch(evidence_commit):
+            raise ValueError("A task ID and full immutable evidence commit are required")
+        with self.transaction() as db:
+            project = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+            if project is None or project["repository"] != repository.lower():
+                raise ValueError("Evidence repository does not match the registered project")
+            prior = db.execute("SELECT * FROM reviews WHERE project_id=? AND task_id=?",
+                               (project_id, task_id)).fetchone()
+            if prior is not None:
+                if prior["evidence_commit"] != evidence_commit:
+                    raise ValueError("A different evidence commit already owns this task ID")
+                return self._review(prior)
+            review = Review(uuid4().hex, project_id, task_id, project["repository"], evidence_commit,
+                            project["conversation_url"], project["generation"], project["receipt_source"])
+            db.execute(
+                "INSERT INTO reviews (request_id,project_id,task_id,repository,evidence_commit,conversation_url,"
+                "generation,receipt_source,state) VALUES (?,?,?,?,?,?,?,?,'queued')",
+                (review.request_id, review.project_id, review.task_id, review.repository, review.evidence_commit,
+                 review.conversation_url, review.generation, review.receipt_source),
+            )
+            self._event(db, review.request_id, "queued")
+            return review
+
+    def set_paused(self, project_id: str, paused: bool) -> None:
+        with desktop_lock(self.lock_path), self.transaction() as db:
+            result = db.execute("UPDATE projects SET paused=? WHERE project_id=?", (paused, project_id))
+            if result.rowcount != 1:
+                raise ValueError("Unknown project")
+
+    def pump_one(self, transport: ReviewTransport) -> Review | None:
+        with desktop_lock(self.lock_path):
+            with self.transaction() as db:
+                interrupted = db.execute("SELECT request_id FROM reviews WHERE state='sending'").fetchall()
+                for row in interrupted:
+                    self._transition(db, row["request_id"], "uncertain")
+                row = db.execute("""
+                    SELECT r.* FROM reviews r JOIN projects p USING(project_id)
+                    WHERE r.state='queued' AND p.paused=0 AND r.generation=p.generation
+                    AND NOT EXISTS (
+                        SELECT 1 FROM handovers h WHERE h.project_id=r.project_id AND h.activated_at IS NULL
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM reviews other WHERE other.project_id=r.project_id
+                        AND other.state IN ('submitted','blocked','uncertain')
+                    )
+                    ORDER BY r.sequence LIMIT 1
+                """).fetchone()
+                if row is None:
+                    return None
+                review = self._review(row)
+                self._transition(db, review.request_id, "sending")
+
+            try:
+                outcome = transport.submit(review)
+                if not isinstance(outcome, Delivery):
+                    raise ValueError("Unknown transport outcome")
+            except Exception:
+                self._finish_send(review.request_id, Delivery.UNCERTAIN)
+                raise
+            self._finish_send(review.request_id, outcome)
+            return review
+
+    def _finish_send(self, request_id: str, outcome: Delivery) -> None:
+        with self.transaction() as db:
+            row = db.execute("SELECT state FROM reviews WHERE request_id=?", (request_id,)).fetchone()
+            if row["state"] == "sending":
+                self._transition(db, request_id, outcome.value)
+            # Authenticated receipts can arrive before the adapter returns.
+
+    def record_receipt(self, receipt: Receipt) -> bool:
+        if not receipt.receipt_id.strip() or receipt.verdict not in {"pass", "reject", "withhold"}:
+            raise ValueError("Receipt must carry an external ID and recognized verdict")
+        with self.transaction() as db:
+            row = db.execute("""
+                SELECT r.*, p.generation AS active_generation, p.conversation_url AS active_conversation
+                FROM reviews r JOIN projects p USING(project_id) WHERE r.request_id=?
+            """, (receipt.review.request_id,)).fetchone()
+            if (row is None or self._review(row) != receipt.review
+                    or row["active_generation"] != receipt.review.generation
+                    or row["active_conversation"] != receipt.review.conversation_url
+                    or row["receipt_source"] != receipt.source):
+                raise ValueError("Receipt does not match the active review binding")
+            if row["state"] == "reviewed":
+                if (row["receipt_id"], row["verdict"]) != (receipt.receipt_id, receipt.verdict):
+                    raise ValueError("A conflicting receipt already closed this review")
+                return False
+            if row["state"] not in {"sending", "submitted", "uncertain"}:
+                raise ValueError("Review has no recorded send attempt")
+            db.execute("UPDATE reviews SET receipt_id=?, verdict=? WHERE request_id=?",
+                       (receipt.receipt_id, receipt.verdict, receipt.review.request_id))
+            self._transition(db, receipt.review.request_id, "reviewed")
+            return True
+
+    def retry_known_block(self, request_id: str) -> None:
+        with self.transaction() as db:
+            row = db.execute("SELECT state FROM reviews WHERE request_id=?", (request_id,)).fetchone()
+            if row is None or row["state"] != "blocked":
+                raise ValueError("Only a verified pre-send block can be retried")
+            self._transition(db, request_id, "queued")
+
+    def prepare_handover(self, project_id: str, conversation_url: str, snapshot_digest: str) -> Handover:
+        next_project, next_id = conversation_identity(conversation_url)
+        if not re.fullmatch(r"[0-9a-f]{64}", snapshot_digest):
+            raise ValueError("A SHA-256 handover snapshot is required")
+        with desktop_lock(self.lock_path), self.transaction() as db:
+            row = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+            if row is None:
+                raise ValueError("Unknown project")
+            current_project, _ = conversation_identity(row["conversation_url"])
+            if next_project is None or next_project != current_project:
+                raise ValueError("Handover requires a new conversation in the same verified project")
+            pending = db.execute("SELECT 1 FROM reviews WHERE project_id=? AND state!='reviewed'",
+                                 (project_id,)).fetchone()
+            if pending is not None:
+                raise ValueError("Finish or reconcile existing reviews before this prototype handover")
+            self._check_unused_conversation(db, next_id)
+            handover = Handover(project_id, row["generation"] + 1, conversation_url, snapshot_digest,
+                                uuid4().hex, row["receipt_source"])
+            db.execute(
+                "INSERT INTO handovers (project_id,generation,outgoing_id,conversation_url,conversation_id,"
+                "snapshot_digest,challenge,receipt_source) VALUES (?,?,?,?,?,?,?,?)",
+                (project_id, handover.next_generation, row["conversation_id"], conversation_url, next_id,
+                 snapshot_digest, handover.challenge, handover.receipt_source),
+            )
+            return handover
+
+    def activate_handover(self, acknowledgment: Handover, source: str) -> None:
+        with desktop_lock(self.lock_path), self.transaction() as db:
+            row = db.execute("SELECT * FROM handovers WHERE project_id=? AND generation=? AND activated_at IS NULL",
+                             (acknowledgment.project_id, acknowledgment.next_generation)).fetchone()
+            if (row is None or row["receipt_source"] != source
+                    or (row["conversation_url"], row["snapshot_digest"], row["challenge"], row["receipt_source"])
+                    != (acknowledgment.conversation_url, acknowledgment.snapshot_digest,
+                        acknowledgment.challenge, acknowledgment.receipt_source)):
+                raise ValueError("Handover acknowledgment does not match the pending binding")
+            db.execute("UPDATE projects SET conversation_url=?, conversation_id=?, generation=? WHERE project_id=?",
+                       (row["conversation_url"], row["conversation_id"], row["generation"], row["project_id"]))
+            db.execute("UPDATE handovers SET activated_at=? WHERE project_id=? AND generation=?",
+                       (datetime.now(UTC).isoformat(timespec="milliseconds"), row["project_id"], row["generation"]))
+            # Tasks completed while dispatch was paused have never been sent.
+            db.execute("UPDATE reviews SET conversation_url=?, generation=? WHERE project_id=? AND state='queued'",
+                       (row["conversation_url"], row["generation"], row["project_id"]))
+
+    @staticmethod
+    def _check_unused_conversation(db: sqlite3.Connection, identifier: str) -> None:
+        exists = db.execute("""
+            SELECT conversation_id FROM projects WHERE conversation_id=?
+            UNION ALL SELECT conversation_id FROM handovers WHERE conversation_id=? OR outgoing_id=?
+        """, (identifier, identifier, identifier)).fetchone()
+        if exists is not None:
+            raise ValueError("Conversation is already bound or reserved")
+
+    def activity(self) -> list[dict[str, str]]:
+        with closing(sqlite3.connect(self.database)) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute("""
+                SELECT e.recorded_at, r.project_id, r.task_id, e.state FROM events e
+                JOIN reviews r USING(request_id) ORDER BY e.sequence
+            """)]
+
+    @staticmethod
+    def _review(row: sqlite3.Row) -> Review:
+        return Review(*(row[field] for field in (
+            "request_id", "project_id", "task_id", "repository", "evidence_commit",
+            "conversation_url", "generation", "receipt_source"
+        )))
+
+    @classmethod
+    def _transition(cls, db: sqlite3.Connection, request_id: str, state: str) -> None:
+        db.execute("UPDATE reviews SET state=? WHERE request_id=?", (state, request_id))
+        cls._event(db, request_id, state)
+
+    @staticmethod
+    def _event(db: sqlite3.Connection, request_id: str, state: str) -> None:
+        db.execute("INSERT INTO events (recorded_at,request_id,state) VALUES (?,?,?)",
+                   (datetime.now(UTC).isoformat(timespec="milliseconds"), request_id, state))
