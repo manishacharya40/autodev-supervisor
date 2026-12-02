@@ -406,3 +406,14 @@ class AutoDevModelPoolTests(unittest.TestCase):
         with patch.object(mf, "discover_models", return_value=discovery([self.paid], refreshed=True)):
             with self.assertRaisesRegex(mf.ProviderUnavailable, "no_eligible_free_models"):
                 self.pool().select()
+
+    def test_legacy_ambiguous_message_does_not_block_other_models(self):
+        from autodev.opencode_models import FREE_LIMIT_MESSAGE
+
+        pool = self.pool()
+        pool.record_confirmed_account_quota(FREE_LIMIT_MESSAGE, time.time() + 300)
+        with patch.object(mf, "discover_models", return_value=self.catalog):
+            model, _ = pool.select(tried={self.alpha.qualified_id})
+            self.assertEqual(model, self.beta)
+            with self.assertRaisesRegex(mf.ProviderUnavailable, "all_ready_free_models_tried"):
+                pool.select(tried={self.alpha.qualified_id, self.beta.qualified_id})

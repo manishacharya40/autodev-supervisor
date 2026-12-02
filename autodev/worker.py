@@ -14,11 +14,10 @@ from typing import Iterable
 from urllib.parse import urlsplit
 
 from . import model_failover as upstream
-from .opencode_models import OpenCodeModels
+from .opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from .routing import ProjectMode, REPOSITORY, TASK, desktop_lock
 
 
-FREE_LIMIT_MESSAGE = "OpenCode reported that its free usage limit was reached"
 FREE_LIMIT_RECORD = re.compile(
     rb'(?m)^timestamp=[^\r\n]*\blevel=ERROR\b[^\r\n]*\bmessage="stream error"'
     rb'[^\r\n]*\bproviderID=opencode\b[^\r\n]*\berror\.error="AI_(?:APICall|Retry)Error:'
@@ -86,11 +85,11 @@ class WorkerTimedOut(Exception):
 
 
 class WorkerRunner:
-    def __init__(self, state_dir: Path, *, timeout: int = 1800, model_attempts: int = 3,
+    def __init__(self, state_dir: Path, *, timeout: int = 1800, model_attempts: int | None = None,
                  mode: Callable[[str], ProjectMode] = lambda _project: ProjectMode.RUNNING,
                  stop_generation: Callable[[str], int] = lambda _project: 0,
                  on_worker_start: Callable[[WorkerTask, str], None] | None = None) -> None:
-        if not 1 <= timeout <= 86400 or not 1 <= model_attempts <= 10:
+        if not 1 <= timeout <= 86400 or (model_attempts is not None and model_attempts < 1):
             raise ValueError("Worker timeout or model attempts is out of range")
         self.state_dir = state_dir.resolve()
         self.timeout = timeout
@@ -134,7 +133,7 @@ class WorkerRunner:
             old = json.loads(checkpoint.read_text(encoding="utf-8"))
         except FileNotFoundError:
             old = None
-        if old is not None and (type(old) is not dict or old.get("status") != "provider_wait"):
+        if old is not None and (type(old) is not dict or old.get("status") not in {"provider_wait", "switching_models"}):
             raise ValueError("Task already ran or needs crash reconciliation")
         head = _git(path, "rev-parse", "HEAD")
         identity = {"project": task.project_id, "task": task.task_id, "checkout": str(path), "baseline": head,
@@ -147,6 +146,7 @@ class WorkerRunner:
         started_at = old.get("started_at") if old else None
         elapsed = old.get("worker_seconds", 0.0) if old else 0.0
         switches = list(old.get("model_failures", [])) if old else []
+        tried = set(old.get("sweep_tried", [])) if old and old["status"] == "switching_models" else set()
 
         def save(state: str, model: str | None, reason: str | None = None,
                  retry_at: float | None = None) -> WorkerResult:
@@ -154,14 +154,25 @@ class WorkerRunner:
                 "identity": identity, "status": state, "model": model,
                 "reason": reason, "retry_at": retry_at, "updated_at": upstream.utc_now(),
                 "started_at": started_at, "worker_seconds": elapsed, "model_failures": switches,
+                "sweep_tried": sorted(tried),
             })
             return WorkerResult(task, state, model, reason, retry_at)
 
-        if old and old.get("retry_at") is not None and time.time() < old["retry_at"]:
+        legacy_quota = bool(old and old.get("reason") == "opencode_free_usage_limit" and old.get("model"))
+        if old and not legacy_quota and old.get("retry_at") is not None and time.time() < old["retry_at"]:
             return WorkerResult(task, "provider_wait", old["model"], old["reason"], old["retry_at"])
 
-        tried: set[str] = set()
-        for _ in range(self.model_attempts):
+        if legacy_quota:
+            tried.add(old["model"])
+            if (old.get("retry_at") or 0) > time.time():
+                models.record_model_failure(
+                    old["model"], upstream.ModelFailure("opencode_free_usage_limit", FREE_LIMIT_MESSAGE,
+                                                         None, "stderr", ""),
+                    now=old["retry_at"] - 300,
+                )
+        while True:
+            if self.model_attempts is not None and len(tried) >= self.model_attempts:
+                return save("provider_wait", None, "model_switch_limit", time.time() + 60)
             try:
                 model, _reason = models.select(tried=tried)
             except upstream.ProviderUnavailable as exc:
@@ -169,6 +180,8 @@ class WorkerRunner:
             except upstream.ModelDiscoveryError:
                 return save("provider_wait", None, "model_discovery_failed", time.time() + 60)
             model_id = model.qualified_id
+            if model_id in tried:
+                return save("provider_wait", None, "all_ready_free_models_tried", time.time() + 60)
             generation = self.stop_generation(task.project_id)
             if self.mode(task.project_id) != ProjectMode.RUNNING:
                 if tried or old:
@@ -211,15 +224,10 @@ class WorkerRunner:
             if failure is None:
                 return save("succeeded" if not exit_code else "failed", model_id,
                             None if not exit_code else f"OpenCode exit code {exit_code}")
-            if failure.kind == "opencode_free_usage_limit":
-                retry_at = time.time() + 300
-                models.record_confirmed_account_quota(FREE_LIMIT_MESSAGE, retry_at)
-                return save("provider_wait", model_id, "opencode_free_usage_limit", retry_at)
             models.record_model_failure(model, failure)
             switches.append({"model": model_id, "reason": failure.kind, "at": upstream.utc_now()})
-            save("switching_models", model_id, failure.kind)
             tried.add(model_id)
-        return save("provider_wait", model_id, "model_switch_limit", time.time() + 60)
+            save("switching_models", model_id, failure.kind)
 
     def _run(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
              model: str, resumed: bool, generation: int, on_start: Callable[[], None]):

@@ -581,6 +581,13 @@ def select_model(
             details={"cooling": cooling, "rejected": rejected},
         )
     fresh = [model for model in available if model.qualified_id not in tried_set]
+    if not fresh and config.get("model_require_untried"):
+        next_probe = now + int(config.get("model_retry_base_seconds", 30))
+        raise ProviderUnavailable(
+            "all_ready_free_models_tried", retry_at=min([next_probe, *future]),
+            models_considered=[item.qualified_id for item in eligible],
+            details={"cooling": cooling, "rejected": rejected},
+        )
     pool = fresh or available
     preferred = [str(item) for item in config.get("model_preferred", [])]
     preferred_index = {item: index for index, item in enumerate(preferred)}
@@ -787,7 +794,9 @@ class ModelHealthStore:
         now = iso_at(now_epoch)
         base = int(config.get("model_retry_base_seconds", 30))
         maximum = int(config.get("model_retry_max_seconds", 900))
-        if failure.kind == "quota":
+        if failure.kind == "opencode_free_usage_limit":
+            base = max(base, 300)
+        if failure.kind in {"quota", "opencode_free_usage_limit"}:
             maximum = max(maximum, int(config.get("model_quota_cooldown_max_seconds", 3600)))
         elif failure.kind == "provider_unavailable" or failure.kind == "network":
             maximum = max(maximum, int(config.get("model_provider_cooldown_max_seconds", 1800)))

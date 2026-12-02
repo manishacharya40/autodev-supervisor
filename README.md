@@ -255,8 +255,11 @@ uses a separate `sandbox-workflow-state` directory and requires a verified
 free OpenCode model. The same launcher publishes and verifies the resulting
 evidence before it sends the review. If AutoDev cannot locate OpenCode or
 verify free-model eligibility, the workflow stops with a diagnostic.
-An observed provider cooldown triggers up to three automatic retries at the
-recorded retry times. The sandbox keeps its checkpoint between launches.
+An OpenCode free-limit message puts the affected model on cooldown. The
+launcher tries each remaining eligible free model before waiting. An
+independently confirmed account-wide limit still pauses that profile. The
+sandbox retries up to three times after a sweep exhausts the ready models
+and keeps its checkpoint between launches.
 The Windows run of `AUTODEV-OPENCODE-004` detected the provider's free usage
 limit and completed all three scheduled retries. The provider refused every
 attempt and the launcher stopped with the task checkpoint retained. The

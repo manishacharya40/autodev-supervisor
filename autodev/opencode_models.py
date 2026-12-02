@@ -10,6 +10,7 @@ from typing import Any, Iterable
 from . import model_failover as upstream
 
 PROFILE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+FREE_LIMIT_MESSAGE = "OpenCode reported that its free usage limit was reached"
 
 
 class OpenCodeModels:
@@ -28,17 +29,24 @@ class OpenCodeModels:
         self.profile = credential_profile
         self.health = upstream.ModelHealthStore(Path(state_dir) / f"{key}.json")
         self.settings = {**settings, "model_allow_cache_metadata": False,
-                         "model_provider_allowlist": [provider]}
+                         "model_provider_allowlist": [provider], "model_require_untried": True}
+        self._discovery: upstream.DiscoveryResult | None = None
+        self._catalog_verified_at = 0.0
 
     def select(self, *, tried: Iterable[str] = ()) -> tuple[upstream.ModelInfo, str]:
-        self._check_quota(self.health.load())
-        discovery = upstream.discover_models(self.settings, refresh=True)
-        if discovery.source != "verbose" or not discovery.refreshed:
-            raise upstream.ProviderUnavailable("fresh_model_pricing_unverified")
-        eligible, denied = upstream.eligible_models(discovery.models, self.settings)
-        health = self.health.note_discovery(discovery, eligible, denied, self.settings)
+        tried = set(tried)
+        health = self.health.load()
         self._check_quota(health)
-        return upstream.select_model(discovery.models, self.settings, health, tried=tried)
+        if not tried or self._discovery is None or time.monotonic() - self._catalog_verified_at >= 60:
+            discovery = upstream.discover_models(self.settings, refresh=True)
+            if discovery.source != "verbose" or not discovery.refreshed:
+                raise upstream.ProviderUnavailable("fresh_model_pricing_unverified")
+            self._discovery = discovery
+            self._catalog_verified_at = time.monotonic()
+            eligible, denied = upstream.eligible_models(discovery.models, self.settings)
+            health = self.health.note_discovery(discovery, eligible, denied, self.settings)
+            self._check_quota(health)
+        return upstream.select_model(self._discovery.models, self.settings, health, tried=tried)
 
     def record_model_failure(self, model: upstream.ModelInfo | str, failure: upstream.ModelFailure,
                              *, now: float | None = None) -> None:
@@ -61,6 +69,9 @@ class OpenCodeModels:
 
     def _check_quota(self, health: dict[str, Any]) -> None:
         hold = health.get("account_quota", {})
+        # Older builds saved an ambiguous model error as an account-wide hold.
+        if hold.get("reason") == FREE_LIMIT_MESSAGE:
+            return
         if hold.get("retry_at", 0) > time.time():
             raise upstream.ProviderUnavailable(
                 "account_quota_exhausted", retry_at=hold["retry_at"],

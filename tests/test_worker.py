@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from autodev.model_failover import ProviderUnavailable
-from autodev.opencode_models import OpenCodeModels
+from autodev.model_failover import DiscoveryResult, ModelInfo, ProviderUnavailable, utc_now
+from autodev.opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from autodev.routing import ReviewRouter
 from autodev.sandbox import sandbox_conversation
 from autodev.worker import WorkerRunner, WorkerTask
@@ -150,29 +150,53 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Output bytes: 0.", result.reason)
         self.assertNotIn("private-value-not-for-report", result.reason)
 
-    def test_opencode_free_pool_limit_stops_early_and_holds_the_shared_profile(self):
+    def test_opencode_free_limit_tries_every_free_model_before_waiting(self):
         task, _ = self.setup_task("quota", "free-usage-limit")
-        model = SimpleNamespace(qualified_id="opencode/fixture-free")
         settings = {"opencode_executable": sys.executable}
         models = OpenCodeModels(self.root / "health", "opencode", "fixture-profile", settings)
         real_popen = subprocess.Popen
+        started = Mock()
+        free = [f"opencode/fixture-{letter}" for letter in "abcd"]
+        catalog = [ModelInfo.from_payload(name, {
+            "id": name.split("/")[1], "providerID": "opencode",
+            "cost": {"input": cost, "output": 0, "cache": {"read": 0, "write": 0}},
+            "limit": {"context": 200000}, "capabilities": {"toolcall": True},
+        }, "verbose") for name, cost in [(name, 0) for name in free] + [("opencode/paid", 1)]]
+        fresh = DiscoveryResult(models=catalog, source="verbose", refreshed=True, command=[],
+                                refresh_error=None, attempted_refresh=True, discovered_at=utc_now())
 
         def spawn(command, *args, **kwargs):
             if command[1:4] == ["--print-logs", "--log-level", "INFO"]:
                 command = [command[0], *command[4:]]
             return real_popen(command, *args, **kwargs)
 
-        runner = WorkerRunner(self.root / "state", timeout=4)
-        with (patch.object(models, "select", return_value=(model, "")) as select,
+        runner = WorkerRunner(self.root / "state", timeout=4, on_worker_start=started)
+        with (patch("autodev.model_failover.discover_models", return_value=fresh) as discover,
               patch("autodev.worker.subprocess.Popen", side_effect=spawn)):
             result = runner.execute(task, models)
+            discover.assert_called_once()
+            other_project_pool = OpenCodeModels(self.root / "health", "opencode", "fixture-profile", settings)
+            with self.assertRaises(ProviderUnavailable) as queued:
+                other_project_pool.select()
         self.assertEqual(result.status, "provider_wait")
-        self.assertEqual(result.reason, "opencode_free_usage_limit")
-        select.assert_called_once()
-        other_project_pool = OpenCodeModels(self.root / "health", "opencode", "fixture-profile", settings)
-        with self.assertRaises(ProviderUnavailable) as queued:
-            other_project_pool.select()
+        self.assertEqual(result.reason, "all_free_models_cooling")
+        self.assertEqual([call.args[1] for call in started.call_args_list], free)
+        self.assertNotIn("account_quota", models.health.load())
         self.assertEqual(queued.exception.retry_at, result.retry_at)
+
+    def test_old_model_quota_checkpoint_can_try_an_alternate_immediately(self):
+        task, models = self.setup_task("upgrade")
+        models.select.side_effect = ProviderUnavailable("setup", retry_at=time.time() + 300)
+        self.assertEqual(self.runner.execute(task, models).status, "provider_wait")
+        path = self.root / "state/upgrade/TASK-1/checkpoint.json"
+        checkpoint = json.loads(path.read_text())
+        checkpoint.update({"reason": "opencode_free_usage_limit", "model": "fixture/previous"})
+        path.write_text(json.dumps(checkpoint), encoding="utf-8")
+        models.select.side_effect = None
+        result = self.runner.execute(task, models)
+        self.assertEqual(result.status, "succeeded")
+        models.select.assert_called_with(tried={"fixture/previous"})
+        self.assertEqual(models.record_model_failure.call_args.args[1].message, FREE_LIMIT_MESSAGE)
 
 
     def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):
