@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import time
@@ -50,17 +51,52 @@ def checkout_evidence(fixture: dict, checkout: Path) -> None:
         raise ValueError("The existing sandbox checkout belongs to another repository.")
 
 
+def find_opencode(fixture: dict) -> Path:
+    home = Path.home()
+    candidates = [os.environ.get("AUTODEV_OPENCODE_EXE"), shutil.which("opencode.exe")]
+    previous_config = fixture.get("opencode_installation_config")
+    if previous_config:
+        config_path = home / previous_config
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            supplied = config.get("opencode_executable")
+            if isinstance(supplied, str):
+                candidates.append(str(config_path.parent / os.path.expandvars(supplied)))
+        except (OSError, ValueError):
+            pass
+
+    candidates.extend((str(home / ".opencode/bin/opencode.exe"), str(home / ".local/bin/opencode.exe")))
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(str(Path(local_app_data) / "Programs/OpenCode/opencode.exe"))
+
+    # npm can place only a .cmd shim on PATH. Find its native package without running the shim.
+    shim = shutil.which("opencode.cmd")
+    npm_roots = [Path(value).parent for value in (*candidates, shim)
+                 if value and Path(value).suffix.casefold() == ".cmd"]
+    if os.environ.get("APPDATA"):
+        npm_roots.append(Path(os.environ["APPDATA"]) / "npm")
+    arch = "arm64" if platform.machine().casefold() in {"arm64", "aarch64"} else "x64"
+    package_names = [f"opencode-windows-{arch}"]
+    if arch == "x64":
+        package_names.append("opencode-windows-x64-baseline")
+    for npm in npm_roots:
+        modules = npm / "node_modules"
+        for package in package_names:
+            for parent in (modules, modules / "opencode-ai/node_modules"):
+                candidates.append(str(parent / package / "bin/opencode.exe"))
+
+    for value in candidates:
+        if value:
+            path = Path(value)
+            if path.suffix.casefold() == ".exe" and path.is_file():
+                return path.resolve()
+    raise ValueError("OpenCode was not found on PATH, in its standard install folders, or in the supplied installation config. No model was started.")
+
+
 def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
                router: ReviewRouter, github: GitHubReader):
-    executable = os.environ.get("AUTODEV_OPENCODE_EXE") or shutil.which("opencode.exe")
-    if not executable:
-        executable = next((str(path) for path in (
-            Path.home() / ".opencode/bin/opencode.exe",
-            Path.home() / ".local/bin/opencode.exe",
-        ) if path.is_file()), None)
-    if not executable or not Path(executable).is_file() or Path(executable).suffix.casefold() != ".exe":
-        raise ValueError("The OpenCode Windows executable was not found. AutoDev did not start a model.")
-    settings = {"opencode_executable": str(Path(executable).resolve())}
+    settings = {"opencode_executable": str(find_opencode(fixture))}
     models = OpenCodeModels(root / "model-health", "opencode", "sandbox-local", settings)
     task = WorkerTask(project, fixture["task"], checkout, fixture["repository"], fixture["branch"], fixture["objective"])
     runner = WorkerRunner(root / "workers", timeout=300, mode=router.project_mode,

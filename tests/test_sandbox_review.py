@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -6,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from autodev.desktop import WindowsDesktop
 from autodev.sandbox import sandbox_conversation
-from autodev.sandbox_review import preflight_reader, run_worker
+from autodev.sandbox_review import find_opencode, preflight_reader, run_worker
 
 
 class SandboxReviewTests(unittest.TestCase):
@@ -58,3 +59,27 @@ class SandboxReviewTests(unittest.TestCase):
             self.assertIs(result, publish.return_value)
             self.assertEqual(models.call_args.args[1], "opencode")
             self.assertEqual(publish.call_args.args[1:], (folder, "exchange", router, github))
+
+    def test_finds_open_code_from_an_existing_installation_config(self):
+        with (TemporaryDirectory() as temp, patch("autodev.sandbox_review.shutil.which", return_value=None),
+              patch.dict("autodev.sandbox_review.os.environ", clear=True),
+              patch("autodev.sandbox_review.Path.home", return_value=Path(temp))):
+            root = Path(temp)
+            config = root / "existing.json"
+            executable = root / "existing-opencode.exe"
+            executable.touch()
+            config.write_text(json.dumps({"opencode_executable": str(executable)}), encoding="utf-8-sig")
+            self.assertEqual(find_opencode({"opencode_installation_config": config.name}), executable.resolve())
+
+    def test_finds_native_npm_install_without_executing_the_shim(self):
+        with (TemporaryDirectory() as temp, patch("autodev.sandbox_review.shutil.which") as which,
+              patch.dict("autodev.sandbox_review.os.environ", clear=True),
+              patch("autodev.sandbox_review.platform.machine", return_value="AMD64"),
+              patch("autodev.sandbox_review.Path.home", return_value=Path(temp))):
+            root = Path(temp)
+            shim = root / "opencode.cmd"
+            which.side_effect = [None, str(shim)]
+            executable = root / "node_modules/opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe"
+            executable.parent.mkdir(parents=True)
+            executable.touch()
+            self.assertEqual(find_opencode({}), executable.resolve())
