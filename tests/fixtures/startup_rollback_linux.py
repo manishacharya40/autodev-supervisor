@@ -40,7 +40,7 @@ def main() -> None:
             return result.stdout
 
         current.write_text("good")
-        verify()
+        assert "Startup verified for good." in verify()
         assert (root / "startup-verified.txt").read_text() == "good"
         print("PASS: healthy candidate recorded as verified.")
         current.write_text("bad")
@@ -62,6 +62,11 @@ def main() -> None:
         assert current.read_text() == "bad"
         assert database.read_bytes() == b"unchanged project data"
         print("PASS: failed first install stops with pointer and project data preserved.")
+        previous.write_text("old")
+        (root / "versions/bad/runtime/python.exe").chmod(0o644)
+        verify(ok=False)
+        assert current.read_text() == "bad"
+        print("PASS: failure to launch the probe leaves the selected release unchanged.")
 
 
 if __name__ == "__main__":

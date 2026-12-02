@@ -15,23 +15,38 @@ function Read-Release([string]$Path) {
 }
 
 function Test-Startup([string]$Release) {
-    $version = Join-Path $root "versions/$Release"
-    $runtime = Join-Path $version 'runtime/python.exe'
-    if (-not [IO.File]::Exists($runtime)) { return $false }
+    $version = [IO.Path]::GetFullPath((Join-Path $root "versions/$Release"))
+    $runtime = [IO.Path]::GetFullPath((Join-Path $version 'runtime/python.exe'))
+    $launch = New-Object System.Diagnostics.ProcessStartInfo
+    $launch.FileName = $runtime
+    $launch.WorkingDirectory = $version
+    $launch.Arguments = '-m autodev.application --startup-probe'
+    $launch.UseShellExecute = $false
+    $probe = New-Object System.Diagnostics.Process
     try {
-        $probe = Start-Process -FilePath $runtime -WorkingDirectory $version -NoNewWindow -PassThru -ArgumentList '-m', 'autodev.application', '--startup-probe'
-    } catch {
-        return $false
-    }
-    try {
+        $probe.StartInfo = $launch
+        if (-not $probe.Start()) {
+            Write-Warning "The startup test process could not be started for $Release."
+            return $false
+        }
         if (-not $probe.WaitForExit(20000)) {
             if (-not $probe.HasExited) { $probe.Kill() }
             if (-not $probe.WaitForExit(3000)) {
                 throw 'The isolated startup test process could not be stopped.'
             }
+            Write-Warning "The startup test timed out for $Release."
             return $false
         }
-        return $probe.ExitCode -eq 0
+        $exitCode = $probe.ExitCode
+        if ($exitCode -ne 0) {
+            Write-Warning "The startup test for $Release exited with code $exitCode."
+            return $false
+        }
+        return $true
+    } catch [System.ComponentModel.Win32Exception] {
+        # A launch error identifies a Windows process setup problem. Surface it
+        # explicitly so the selected release is not marked unhealthy on that basis.
+        throw "Could not start the isolated startup test for ${Release}: $($_.Exception.GetBaseException().Message)"
     } finally {
         $probe.Dispose()
     }
@@ -63,6 +78,7 @@ try {
         $app = Join-Path $root "versions/$release/autodev/application.py"
         $appExists = [IO.File]::Exists($app) -and
             [IO.File]::Exists((Join-Path $root "versions/$release/runtime/python.exe"))
+        if (-not $appExists) { Write-Warning "Required application files are missing for $release." }
         if (-not $appExists -or ($release -ne $verified -and $release -ne $restored)) {
             if ($appExists -and (Test-Startup $release)) {
                 [IO.File]::WriteAllText($marker, $release)
@@ -86,6 +102,14 @@ try {
         }
     } finally {
         $appLock.Dispose()
+    }
+
+    if ($VerifyOnly) {
+        if ($release -eq (Read-Release $marker)) {
+            Write-Output "Startup verified for $release."
+        } else {
+            Write-Output "Selected previous release $release."
+        }
     }
 
     if (-not $VerifyOnly) {

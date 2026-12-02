@@ -24,6 +24,9 @@ This probe covers the bundled interpreter, imports, SQLite and dashboard.
 Project-specific failures after startup still require separate diagnosis.
 The launcher uses Windows PowerShell under the machine's execution policy.
 Installed Windows execution of this update flow remains an acceptance check.
+The launcher reports the selected release and identifies probe launch errors,
+timeouts, and nonzero exits. If Windows cannot start the probe, the release
+pointer is preserved for diagnosis.
 
 The installer can be reproduced with NSIS and the pinned upstream Python
 runtime. The build verifies its SHA-256 against the expected digest.
