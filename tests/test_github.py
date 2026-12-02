@@ -1,0 +1,139 @@
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from autodev.github import Evidence, GitHubReader, IssueReceiptReader, REQUIRED
+from autodev.routing import ReviewRouter
+from autodev.sandbox import SimulatedDesktop, sandbox_conversation
+
+
+class GitHubEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        self.checkout = root / "checkout"
+        self.checkout.mkdir()
+        self.git("init", "-q", "-b", "development")
+        self.git("config", "user.name", "AutoDev Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("commit", "-qm", "Code revision", "--allow-empty")
+        self.code = self.git("rev-parse", "HEAD")
+        self.router = ReviewRouter(root / "reviews.sqlite3")
+        self.evidence = Evidence("sandbox/repository", "development", self.checkout, "exchange")
+        self.reader = IssueReceiptReader("sandbox/receipts", 11, 991, 992)
+        self.router.register("sample", "Sample project", self.evidence.repository,
+                             sandbox_conversation(1, "sample"), self.reader.source)
+        self.path = self.checkout / "exchange/tasks/BUILD-1"
+        self.path.mkdir(parents=True)
+        self.status = {"task_id": "BUILD-1", "status": "COMPLETED", "review_branch": "development",
+                       "evidence_path": "exchange/tasks/BUILD-1", "commit_after": self.code}
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.checkout), *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def publish_fixture(self, *, tamper=False, extra=False):
+        for file in REQUIRED:
+            (self.path / file).write_bytes(b"Fixture content\n")
+        (self.path / "status.json").write_text(json.dumps(self.status), encoding="utf-8")
+        (self.path / "commit_hash.txt").write_text(self.code + "\n", encoding="utf-8")
+        entries = []
+        for file in sorted(self.path.iterdir()):
+            data = file.read_bytes()
+            entries.append({"path": file.name, "bytes": len(data),
+                            "sha256": hashlib.sha256(data).hexdigest()})
+        manifest = {"files": entries, "file_count": len(entries)}
+        (self.path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        if tamper:
+            (self.path / "test_results.md").write_bytes(b"Altered content\n")
+        if extra:
+            (self.path / "unlisted.md").write_bytes(b"Unlisted\n")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "Published evidence")
+        return self.git("rev-parse", "HEAD")
+
+    def enqueue(self, sha, gh):
+        return self.evidence.enqueue(self.router, gh, "sample", "BUILD-1", sha)
+
+    @staticmethod
+    def gh(sha):
+        return Mock(spec=GitHubReader, **{"get.return_value": {"object": {"type": "commit", "sha": sha}}})
+
+    def test_pinned_evidence_and_connector_receipt_close_review(self):
+        sha = self.publish_fixture()
+        gh = self.gh(sha)
+        result = self.enqueue(sha, gh)
+        self.assertEqual(self.enqueue(sha, gh), result)
+        self.router.pump_one(SimulatedDesktop())
+
+        prompt = self.reader.review_prompt(result, "exchange")
+        self.assertIn(f"/tree/{sha}/exchange/tasks/BUILD-1", prompt)
+        self.assertNotIn(result.conversation_url, prompt)
+        comment = {
+            "id": 76,
+            "issue_url": "https://api.github.com/repos/sandbox/receipts/issues/11",
+            "user": {"id": 991},
+            "performed_via_github_app": {"id": 992},
+            "body": re.search(r"```autodev-receipt[\s\S]*", prompt)[0].replace('"withhold"', '"pass"'),
+        }
+        gh.get.return_value = comment
+        receipt = self.reader.read(gh, result, 76)
+        self.assertTrue(self.router.record_receipt(receipt))
+        self.assertEqual(self.router.activity()[-1]["state"], "reviewed")
+
+        for update in ({"user": {"id": 123}},
+                       {"performed_via_github_app": None},
+                       {"issue_url": "https://api.github.com/repos/sandbox/receipts/issues/12"}):
+            gh.get.return_value = {**comment, **update}
+            with self.subTest(update=update), self.assertRaisesRegex(ValueError, "Unexpected receipt"):
+                self.reader.read(gh, result, 76)
+        gh.get.return_value = {**comment, "body": comment["body"].replace(result.request_id, "wrong-request")}
+        with self.assertRaisesRegex(ValueError, "exact review request"):
+            self.reader.read(gh, result, 76)
+
+    def test_rejects_evidence_outside_published_branch(self):
+        sha = self.publish_fixture()
+        gh = self.gh("f" * 40)
+        gh.get.side_effect = [
+            {"object": {"type": "commit", "sha": "f" * 40}},
+            {"status": "diverged", "merge_base_commit": {"sha": self.code}},
+        ]
+        with self.assertRaisesRegex(ValueError, "outside the configured published branch"):
+            self.enqueue(sha, gh)
+        self.assertEqual(self.router.activity(), [])
+
+    def test_accepts_immutable_ancestor_of_current_branch_head(self):
+        sha = self.publish_fixture()
+        gh = self.gh("f" * 40)
+        gh.get.side_effect = [
+            {"object": {"type": "commit", "sha": "f" * 40}},
+            {"status": "ahead", "merge_base_commit": {"sha": sha}},
+        ]
+        self.assertEqual(self.enqueue(sha, gh).evidence_commit, sha)
+
+    def test_rejects_manifest_hash_mismatch(self):
+        sha = self.publish_fixture(tamper=True)
+        with self.assertRaisesRegex(ValueError, "Evidence hash mismatch"):
+            self.enqueue(sha, self.gh(sha))
+        self.assertEqual(self.router.activity(), [])
+
+    def test_rejects_unlisted_file_even_if_listed_hashes_match(self):
+        sha = self.publish_fixture(extra=True)
+        with self.assertRaisesRegex(ValueError, "complete evidence tree"):
+            self.enqueue(sha, self.gh(sha))
+        self.assertEqual(self.router.activity(), [])
+
+    def test_cli_adapter_uses_read_only_method(self):
+        with patch("autodev.github.subprocess.run") as run:
+            run.return_value.stdout = b'{"id": 76}'
+            self.assertEqual(GitHubReader().get("repos/sandbox/receipts/issues/comments/76"), {"id": 76})
+        self.assertEqual(run.call_args.args[0], [
+            "gh", "api", "--hostname", "github.com", "--method", "GET",
+            "repos/sandbox/receipts/issues/comments/76",
+        ])

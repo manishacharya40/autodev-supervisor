@@ -67,7 +67,34 @@ flight after a desktop interaction completes. Test session loss, an uncertain
 send, and a handover with a stale response. Require three correctly routed live
 reviews before enabling dispatch.
 
-This build has no live ChatGPT, GitHub or OpenCode adapter, desktop UI, installer,
-or resource scheduler. Windows and real concurrent
+This build has no live ChatGPT transport, OpenCode worker launcher, desktop UI,
+installer, or resource scheduler. The GitHub reader has been tested with fixtures. Windows and real concurrent
 worker execution require separate acceptance. Run the first live test in a
 sandbox with accounts and conversation bindings authorized for that purpose.
+
+## GitHub evidence and receipts
+
+`autodev.github` reuses the ATM Pro pinned-commit evidence pattern with
+project-specific repositories, branches, evidence roots and receipt issues.
+It verifies that the evidence commit is published on the configured branch,
+then compares the actual Git blob sizes and SHA-256 hashes against the
+committed manifest. The matched file set must include the instruction,
+status, code revision, implementation summary, test results, changed files
+and limitations. The GitHub CLI adapter makes GET requests only.
+
+To verify an existing published fixture in an authorized sandbox, sign in
+using the normal GitHub CLI flow and run from the AutoDev checkout:
+
+```text
+python -m autodev.verify --repository OWNER/REPO --branch development --checkout LOCAL_CLONE --evidence-root exchange --task TASK-ID --commit EVIDENCE_SHA
+```
+
+The live review adapter must verify the active ChatGPT conversation before
+using the generated prompt. Receipts are bound to the exact routed request
+and accepted only from the configured GitHub issue, author and GitHub App.
+The conversation URL stays local. GitHub provenance verifies the connector
+identity. It does not prove which chat received a prompt, so destination
+verification is still a separate requirement.
+
+Tests use real local Git objects and simulated GitHub responses. They do not
+call a live GitHub service or send ChatGPT messages.
