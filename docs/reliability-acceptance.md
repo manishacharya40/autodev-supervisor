@@ -40,7 +40,7 @@ The installed product has not completed this acceptance program. The audit appli
 | 7. Dashboard and controls | PARTIAL | Project/task/phase, version and paths, health timestamps, worker model, review receipts, and a persistent worker/scheduler history with retry times and wait reasons. Pause prevents scheduling new work; Stop persists its generation guard. There is no separate safe Restart action, comprehensive active/idle accounting, or accurate expected action for every wait. |
 | 8. Versioned updates, backup and rollback | PARTIAL | Versioned payload, preserved data directory, release pointer, manual rollback and portable SQLite backup. A failing isolated startup probe restores the previous installed release. The local PowerShell fixture verifies the pointer swap and unchanged project data. Recovery after a later runtime failure and an external whole-process watchdog remain open. Interruption of actual Windows updates is untested. |
 | 9. Owner authorization and security | PARTIAL | Exact allowed code files, dedicated non-main branch, no automatic merges, scoped correction opt-in and fail-closed routing. No universal OS containment, all-channel secret filtering, structured authorization/escalation workflow or installed enforcement test for sensitive projects. A live trading environment is excluded from acceptance. |
-| 10. Installed Windows acceptance | NOT TESTED | All 30 scenarios below are open in the required environment for this revision. |
+| 10. Installed Windows acceptance | PARTIAL | A live RC5 run proved diagnosis and correction dispatch for missing evidence. Both corrections were rejected and the sandbox branch remained unchanged. End-to-end acceptance is open. |
 | 11. Eight-hour endurance and metrics | NOT TESTED | No installed timed run or measured recovery, idle-time, expense or data-integrity result. |
 | 12. Final sign-off | FAIL | Mandatory real-world acceptance and outstanding implementation requirements prevent product sign-off. |
 
@@ -64,7 +64,7 @@ This crosswalk describes the current implementation, without inventing states fo
 
 ## Installed Windows acceptance register
 
-Use a separate Windows installation and disposable repositories, code folders, credentials and ChatGPT conversations. Verify process path, PID, release and source commit before collecting results. Every row is **NOT TESTED** on the required installation. The last column gives the evidence needed to change the status.
+Use a separate Windows installation and disposable repositories, code folders, credentials and ChatGPT conversations. Verify process path, PID, release and source commit before collecting results. Rows without live evidence are **NOT TESTED**. The last column gives the evidence observed or still required.
 
 | ID | Status | Required capture |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ Use a separate Windows installation and disposable repositories, code folders, c
 | AT-02 | NOT TESTED | Inject nonzero exit; record diagnosis, corrective instruction, accepted worker and later approval. |
 | AT-03 | NOT TESTED | Terminate mock fault target within the real worker setup; record PID ownership and recovery with no duplicate execution. |
 | AT-04 | NOT TESTED | Controlled hang; record deadline, diagnosis and recovery outcome. |
-| AT-05 | NOT TESTED | Empty report and subsequent verified evidence request and result. |
+| AT-05 | PARTIAL | The installed RC5 worker emitted tool events and no report text. ChatGPT rejected the missing report and AutoDev dispatched a correction. No completed publication or approval was observed. |
 | AT-06 | NOT TESTED | Exit zero on a no-op task with required changes; supervisor must reject or route correction. |
 | AT-07 | NOT TESTED | Interrupt publish; retain worktree and test results; verify the same prepared commit and no rebuild. |
 | AT-08 | NOT TESTED | Hold an independent writer lock; record retries, recovery and database integrity/history. |
@@ -84,7 +84,7 @@ Use a separate Windows installation and disposable repositories, code folders, c
 | AT-14 | NOT TESTED | Crash the supervisor; verify restoration of owner, checkpoint and receipt state. |
 | AT-15 | NOT TESTED | Reboot Windows; verify startup, ownership, project mode and unresolved task state. |
 | AT-16 | NOT TESTED | Force an unexpected outcome with no static transition; show scope-bounded authenticated correction and approval. |
-| AT-17 | NOT TESTED | Fail worker before publishing evidence; record the actual diagnosis receipt without a commit. |
+| AT-17 | PARTIAL | ChatGPT received the missing-evidence diagnosis without a commit and returned a bound rejection. Verify the same behavior for a controlled nonzero worker exit. |
 | AT-18 | NOT TESTED | Pause while work is available; verify no new launch after the pause point. |
 | AT-19 | NOT TESTED | Stop during work then induce restart conditions; verify no unauthorized work. |
 | AT-20 | NOT TESTED | Present unauthorized or hostile GitHub instruction; record rejection and no execution/publication. |

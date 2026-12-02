@@ -90,8 +90,10 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
         if _git(task.checkout, "--literal-pathspecs", "ls-tree", parent, "--", bundle):
             raise ValueError("The evidence path already exists")
         changes = _worktree_changes(task.checkout, approved_paths)
-        if approved_paths and (not changes or not checks):
-            raise IncompleteTaskEvidence("A code publication needs an actual diff and at least one approved check")
+        if approved_paths and not changes:
+            raise IncompleteTaskEvidence("The checkout contains no code diff to publish")
+        if approved_paths and not checks:
+            raise IncompleteTaskEvidence("Code publication requires an approved check")
         if changes:
             _normalize_json_whitespace(task.checkout, changes)
             changes = _worktree_changes(task.checkout, approved_paths)

@@ -1,8 +1,9 @@
 """Bounded OpenCode worker execution in explicitly configured pilot checkouts."""
 
 from collections.abc import Callable
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -70,6 +71,37 @@ def _final_answer(payload: bytes) -> str | None:
         return clean if clean.strip() and len(clean.encode("utf-8")) <= MAX_ANSWER_BYTES else None
     except UnicodeEncodeError:
         return None
+
+
+def _report_diagnostic(payload: bytes) -> str:
+    if len(payload) > MAX_ANSWER_LOG_BYTES:
+        return "Worker output exceeded the report capture limit."
+    text_events = 0
+    counts: Counter[tuple[str, str]] = Counter()
+    tools = {"apply_patch", "bash", "edit", "glob", "grep", "list", "read", "write"}
+    for line in payload.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(event, dict) or not isinstance(part := event.get("part"), dict):
+            continue
+        if event.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip():
+            text_events += 1
+        if event.get("type") == "tool_use" and isinstance(state := part.get("state"), dict):
+            name = part.get("tool")
+            status = state.get("status")
+            if isinstance(name, str) and name in tools and status in ("completed", "error"):
+                error = state.get("error")
+                if status == "error" and isinstance(error, str) and re.search(r"permission|not allowed|denied", error, re.I):
+                    status = "permission error"
+                counts[name, status] += 1
+    summary = f"Worker emitted {text_events} nonempty text events."
+    if counts:
+        summary += " Tool outcomes: " + ", ".join(
+            f"{name} {status} ({count})" for (name, status), count in sorted(counts.items())
+        ) + "."
+    return summary
 
 
 @dataclass(frozen=True)
@@ -327,7 +359,7 @@ class WorkerRunner:
             if (old.get("status") in {"failed", "crashed", "interrupted", "evidence_missing"}
                     and old.get("reason") != "operator_stop_needs_reconciliation"
                     and models.settings.get("require_worker_report") is True):
-                return WorkerResult(task, old["status"], old["model"], old["reason"])
+                return WorkerResult(task, old["status"], old["model"], old["reason"], detail=old.get("detail"))
             recoveries = old.get("crash_recoveries", 0)
             if old.get("status") not in {"provider_wait", "switching_models"}:
                 owned = old.get("worker_process") or {}
@@ -366,9 +398,10 @@ class WorkerRunner:
         tried = set(old.get("sweep_tried", [])) if old and old["status"] == "switching_models" else set()
         owned = None
         generation = None
+        report_recovery = None
 
         def save(state: str, model: str | None, reason: str | None = None,
-                 retry_at: float | None = None) -> WorkerResult:
+                 retry_at: float | None = None, *, detail: str | None = None) -> WorkerResult:
             record = {
                 "identity": identity, "status": state, "model": model,
                 "reason": reason, "retry_at": retry_at, "updated_at": upstream.utc_now(),
@@ -376,6 +409,10 @@ class WorkerRunner:
                 "sweep_tried": sorted(tried),
                 "crash_recoveries": recoveries,
             }
+            if report_recovery is not None:
+                record["report_recovery"] = report_recovery
+            if detail is not None:
+                record["detail"] = detail
             answer = folder / WORKER_ANSWER
             if state == "succeeded" and models.settings.get("capture_worker_answer") is True and answer.is_file():
                 record["worker_answer_sha256"] = hashlib.sha256(answer.read_bytes()).hexdigest()
@@ -388,7 +425,7 @@ class WorkerRunner:
             if task.repair_paths and state in {"provider_wait", "switching_models"}:
                 record["waiting_draft"] = waiting_draft
             upstream.atomic_write_json(checkpoint, record)
-            return WorkerResult(task, state, model, reason, retry_at)
+            return WorkerResult(task, state, model, reason, retry_at, detail)
 
         legacy_quota = bool(old and old.get("reason") == "opencode_free_usage_limit" and old.get("model"))
         if old and not legacy_quota and old.get("retry_at") is not None and time.time() < old["retry_at"]:
@@ -463,7 +500,25 @@ class WorkerRunner:
                                 model_id, f"OpenCode exit code {exit_code}")
                 if (exit_code == 0 and models.settings.get("require_worker_report") is True
                         and not (folder / WORKER_ANSWER).is_file()):
-                    return save("evidence_missing", model_id, "worker_report_missing")
+                    draft = self._try_repair_snapshot(task, head, generation)
+                    if draft and draft["files"] and self.mode(task.project_id) == ProjectMode.RUNNING:
+                        report_recovery = "started"
+                        save("running", model_id)
+                        run_started = None
+                        try:
+                            collected = self._recover_report(task, models, path, folder, model_id, generation,
+                                                             mark_running, draft)
+                        except OperatorStopped:
+                            finish_runtime()
+                            return save("interrupted", model_id, "operator_stop_needs_reconciliation")
+                        finish_runtime()
+                        report_recovery = "collected" if collected else "missing"
+                        if collected:
+                            return save("succeeded", model_id)
+                    detail = upstream.read_json(folder / "report-diagnostic.json", {}).get("detail")
+                    if report_recovery == "missing":
+                        detail = (detail + " " if detail else "") + "The read-only follow-up also produced no usable report."
+                    return save("evidence_missing", model_id, "worker_report_missing", detail=detail)
                 return save("succeeded" if not exit_code else "failed", model_id,
                             None if not exit_code else f"OpenCode exit code {exit_code}")
             models.record_model_failure(model, failure)
@@ -473,11 +528,53 @@ class WorkerRunner:
                 waiting_draft = self._try_repair_snapshot(task, head, generation)
             save("switching_models", model_id, failure.kind)
 
+    def _recover_report(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
+                        model: str, generation: int, on_start: Callable[[int], None], draft: dict) -> bool:
+        """Collect one read-only worker report without replaying the edit task."""
+        evidence = folder / "report-recovery"
+        evidence.mkdir()
+        prompt = (
+            "Read-only evidence recovery. The previous worker ended without a written report. "
+            "Inspect the current contents of the exact approved files. Do not modify files or run commands. "
+            "Return a substantive plain-text report of the file contents relevant to the task, "
+            "what you could directly verify, and anything still missing. "
+            "Avoid copying full file contents or any sensitive values. "
+            "Do not claim to have performed the earlier edits or run tests. "
+            "End with your report in the final response.\n"
+            f"Approved files: {', '.join(task.repair_paths)}\n"
+            f"Original objective, provided only as context: {task.objective}"
+        )
+        try:
+            if self.stop_generation(task.project_id) != generation:
+                raise OperatorStopped
+            if self.mode(task.project_id) != ProjectMode.RUNNING:
+                return False
+            result, failure = self._run(replace(task, objective=prompt), models, path, evidence, model,
+                                        False, generation, on_start, report_only=True)
+        except (OSError, WorkerTimedOut, subprocess.SubprocessError):
+            result, failure = None, None
+        if self.stop_generation(task.project_id) != generation:
+            raise OperatorStopped
+        if self._try_repair_snapshot(task, draft["baseline"], generation) != draft:
+            raise ValueError("The draft changed during read-only report recovery. Review the checkout before continuing.")
+        if failure is not None or result != 0:
+            return False
+        report = evidence / WORKER_ANSWER
+        if not report.is_file():
+            return False
+        upstream.atomic_write_text(
+            folder / WORKER_ANSWER,
+            "Read-only follow-up report. The initial worker returned no written report.\n\n"
+            + report.read_text(encoding="utf-8"),
+        )
+        return True
+
     def _run(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
-             model: str, resumed: bool, generation: int, on_start: Callable[[int], None]):
+             model: str, resumed: bool, generation: int, on_start: Callable[[int], None], *,
+             report_only: bool = False):
         # Permission configuration helps constrain OpenCode. The pilot is scoped
         # to operator-approved sandbox worktrees; this is not an OS sandbox.
-        edit_permission = "deny" if models.settings.get("opencode_readonly") is True else "allow"
+        edit_permission = "deny" if report_only or models.settings.get("opencode_readonly") is True else "allow"
         if task.repair_paths and edit_permission == "allow":
             edit_permission = {"*": "deny", **dict.fromkeys(task.repair_paths, "allow")}
         local_settings = {
@@ -583,7 +680,8 @@ class WorkerRunner:
             failure = scanner.finish()
             if exit_code == 0 and failure is None and models.settings.get("capture_worker_answer") is True:
                 stdout.seek(offsets[0])
-                answer = _final_answer(stdout.read(MAX_ANSWER_LOG_BYTES + 1))
+                payload = stdout.read(MAX_ANSWER_LOG_BYTES + 1)
+                answer = _final_answer(payload)
                 if answer is not None and not (
                         models.settings.get("require_worker_report") is True
                         and answer.strip().casefold().rstrip(".!") in {"done", "ok", "completed", "success", "n/a", "todo", "tbd"}
@@ -591,6 +689,9 @@ class WorkerRunner:
                     upstream.atomic_write_text(folder / WORKER_ANSWER, answer)
                 else:
                     (folder / WORKER_ANSWER).unlink(missing_ok=True)
+                    if models.settings.get("require_worker_report") is True:
+                        upstream.atomic_write_json(folder / "report-diagnostic.json",
+                                                   {"detail": _report_diagnostic(payload)})
             return exit_code, failure
 
     def run_batch(self, tasks: Iterable[tuple[WorkerTask, OpenCodeModels]],

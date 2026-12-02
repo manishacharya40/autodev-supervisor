@@ -75,6 +75,13 @@ recovery flow. No automatic draft carry is attempted for a timeout or crash
 with unresolved process ownership. Draft checkpoints do not transfer
 unpublished file contents to another laptop.
 
+When a code worker exits successfully after creating a verified in-scope
+draft and emits no final text, AutoDev tries one separate read-only report
+pass with the same approved free model. It verifies that the draft has
+not changed before accepting the follow-up report. Publication still runs
+the approved checks and requires a real code diff. If the follow-up
+produces no usable report, the task remains incomplete.
+
 The optional project `required_source_paths` list checks named source files
 against Git's tracked tree before launch.
 

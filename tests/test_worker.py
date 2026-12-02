@@ -18,7 +18,7 @@ from autodev.pilot import Pilot
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
 from autodev.standing import StandingPlan
-from autodev.worker import IncompleteTaskEvidence, WorkerRunner, WorkerTask
+from autodev.worker import IncompleteTaskEvidence, WorkerRunner, WorkerTask, _report_diagnostic
 
 
 WORKER = """import json, os, sys, time
@@ -28,6 +28,31 @@ model = sys.argv[sys.argv.index("--model") + 1]
 assert config["model"] == config["small_model"] == model
 assert config["permission"]["*"] == "deny"
 started = time.time()
+if sys.argv[-1].startswith("Read-only evidence recovery."):
+    assert config["permission"]["edit"] == "deny"
+    assert Path("draft.txt").read_bytes() == b"tool-only edit"
+    if "test-missing-follow-up" not in sys.argv[-1]:
+        for kind, part_type, fields in (
+            ("step_start", "step-start", {}),
+            ("text", "text", {"id": "final", "text": "The approved draft file contains tool-only edit."}),
+            ("step_finish", "step-finish", {"reason": "stop"}),
+        ):
+            part = {"type": part_type, "messageID": "m", "sessionID": "s", **fields}
+            print(json.dumps({"type": kind, "sessionID": "s", "part": part}))
+    sys.exit(0)
+if "test-tool-only-edit" in sys.argv[-1]:
+    assert config["permission"]["edit"] == {"*": "deny", "draft.txt": "allow"}
+    path = Path("draft.txt")
+    assert not path.exists(), "The edit task ran twice"
+    path.write_bytes(b"tool-only edit")
+    for kind, part_type, fields in (
+        ("step_start", "step-start", {}),
+        ("tool_use", "tool", {}),
+        ("step_finish", "step-finish", {"reason": "stop"}),
+    ):
+        part = {"type": part_type, "messageID": "m", "sessionID": "s", **fields}
+        print(json.dumps({"type": kind, "sessionID": "s", "part": part}))
+    sys.exit(0)
 if "check-overlap" in sys.argv[-1]:
     launch_dir = Path.cwd().parent / "overlap-fixture"
     (launch_dir / Path.cwd().name).touch()
@@ -179,6 +204,40 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(restart.execute(task, models, publish=publisher), first)
         models.select.assert_called_once()
         publisher.assert_not_called()
+
+    def test_tool_only_edit_collects_report_once_without_repeating_the_edit(self):
+        for has_report in (True, False):
+            with self.subTest(has_report=has_report):
+                task, models = self.setup_task(f"report-recovery-{has_report}")
+                objective = "test-tool-only-edit" + ("" if has_report else " test-missing-follow-up")
+                task = replace(task, objective=objective, repair_paths=("draft.txt",))
+                models.settings.update(capture_worker_answer=True, require_worker_report=True)
+                publish = Mock()
+                result = self.runner.execute(task, models, publish=publish)
+                folder = self.root / "state" / task.project_id / task.task_id
+                checkpoint = json.loads((folder / "checkpoint.json").read_bytes())
+                self.assertTrue((folder / "report-recovery/stdout.log").is_file())
+                self.assertEqual((task.checkout / "draft.txt").read_bytes(), b"tool-only edit")
+                self.assertEqual((folder / "stdout.log").read_bytes().count(b'"type": "tool_use"'), 1)
+                if has_report:
+                    self.assertEqual(result.status, "review_queued")
+                    self.assertEqual(checkpoint["report_recovery"], "collected")
+                    self.assertIn("initial worker returned no written report",
+                                  (folder / "worker_answer.txt").read_text())
+                    publish.assert_called_once()
+                else:
+                    self.assertEqual(result.status, "evidence_missing")
+                    self.assertEqual(checkpoint["report_recovery"], "missing")
+                    self.assertIn("0 nonempty text events", result.detail)
+                    publish.assert_not_called()
+                models.select.assert_called_once()
+
+    def test_missing_report_diagnostics_omit_raw_tool_errors_and_paths(self):
+        event = {"type": "tool_use", "part": {"tool": "write", "state": {
+            "status": "error", "error": "Permission denied for secret fixture path",
+        }}}
+        diagnostic = _report_diagnostic(json.dumps(event).encode())
+        self.assertEqual(diagnostic, "Worker emitted 0 nonempty text events. Tool outcomes: write permission error (1).")
 
     def test_authenticated_correction_preserves_draft_across_restart_and_publishes_once(self):
         net_task, _ = self.setup_task("repair")
