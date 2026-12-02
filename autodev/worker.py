@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,7 @@ from urllib.parse import urlsplit
 from . import model_failover as upstream
 from .github import MAX_FILE, TransientGitHubError
 from .opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
-from .process_identity import process_identity
+from .process_identity import process_identity, stop_expired_worker
 from .routing import ProjectMode, REPOSITORY, TASK, desktop_lock
 
 
@@ -367,19 +368,29 @@ class WorkerRunner:
                 recorded_identity = owned.get("identity")
                 same_generation = (old.get("status") == "running" and recorded_identity
                                    and old.get("stop_generation") == self.stop_generation(task.project_id))
+                exited = (same_generation and (state == "gone" or
+                          (state == "live" and fingerprint and fingerprint != recorded_identity)))
                 if same_generation and state == "live" and fingerprint == recorded_identity:
-                    deadline = old.get("worker_deadline_at")
+                    recorded_deadline = old.get("worker_deadline_at")
+                    deadline = recorded_deadline
                     if deadline is None:
                         last_heartbeat = upstream.moment(old.get("updated_at"))
                         if last_heartbeat is not None:
                             deadline = last_heartbeat + self.timeout
                     now = time.time()
-                    if type(deadline) not in (int, float) or not now < deadline:
+                    if type(deadline) in (int, float) and math.isfinite(deadline) and now < deadline:
+                        return WorkerResult(task, "worker_recovery_wait", old["model"],
+                                            "prior_worker_still_running", min(now + 3, deadline))
+                    if self.mode(task.project_id) != ProjectMode.RUNNING:
+                        return WorkerResult(task, "blocked", old["model"], "project_not_running")
+                    if (type(recorded_deadline) in (int, float) and math.isfinite(recorded_deadline)
+                            and models.settings.get("opencode_readonly") is True and recoveries < 2
+                            and not _git(path, "status", "--porcelain")
+                            and self.mode(task.project_id) == ProjectMode.RUNNING
+                            and old["stop_generation"] == self.stop_generation(task.project_id)):
+                        exited = stop_expired_worker(owned["pid"], recorded_identity)
+                    if not exited:
                         return WorkerResult(task, "blocked", old["model"], "prior_worker_exit_unconfirmed")
-                    return WorkerResult(task, "worker_recovery_wait", old["model"],
-                                        "prior_worker_still_running", min(now + 3, deadline))
-                exited = (same_generation and (state == "gone" or
-                          (state == "live" and fingerprint and fingerprint != recorded_identity)))
                 clean_retry = (exited and models.settings.get("opencode_readonly") is True and recoveries < 2
                                and not _git(path, "status", "--porcelain"))
                 if not clean_retry:

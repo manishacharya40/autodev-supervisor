@@ -33,6 +33,9 @@ class Pilot:
         self.receipt_timeout = doc.get("receipt_timeout_seconds", 180)
         if type(self.receipt_timeout) is not int or not 30 <= self.receipt_timeout <= 86400:
             raise ValueError("Receipt deadline must be between 30 seconds and 24 hours")
+        self.worker_timeout = doc.get("worker_timeout_seconds", 1800)
+        if type(self.worker_timeout) is not int or not 30 <= self.worker_timeout <= 86400:
+            raise ValueError("Worker deadline must be between 30 seconds and 24 hours")
         self.root = (config.parent / doc["state"]).resolve()
         projects = doc["projects"]
         self.projects = {project["id"]: project for project in projects}
@@ -275,7 +278,8 @@ class Pilot:
         def worker_started(task, _model):
             report({"standing_plan": {"project": key, "task": task.task_id, "state": "running"}})
 
-        runner = WorkerRunner(self.root / "workers", mode=mode, stop_generation=self.router.stop_generation,
+        runner = WorkerRunner(self.root / "workers", timeout=self.worker_timeout,
+                              mode=mode, stop_generation=self.router.stop_generation,
                               on_worker_start=worker_started)
         reported = None
         database_waits = 0
@@ -451,7 +455,7 @@ class Pilot:
             if publisher:
                 publishers[key] = publisher
         with desktop_lock(self.root / "worker-batch.lock"):
-            runner = WorkerRunner(self.root / "workers", mode=self.router.project_mode,
+            runner = WorkerRunner(self.root / "workers", timeout=self.worker_timeout, mode=self.router.project_mode,
                                   stop_generation=self.router.stop_generation)
             results = runner.run_batch(batch, max_workers=max_workers, publishers=publishers)
         return skipped + [{"project": r.task.project_id, "task": r.task.task_id, "status": r.status,

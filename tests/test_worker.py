@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -15,7 +17,7 @@ from autodev.model_failover import DiscoveryResult, ModelInfo, ProviderUnavailab
 from autodev.github import TransientGitHubError
 from autodev.opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from autodev.pilot import Pilot
-from autodev.process_identity import process_identity
+from autodev.process_identity import process_identity, stop_expired_worker
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
 from autodev.standing import StandingPlan
@@ -549,6 +551,48 @@ class WorkerTests(unittest.TestCase):
                 process.wait(timeout=5)
         self.assertEqual(restarted.execute(task, models).status, "succeeded")
         models.select.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "win32" or (sys.platform.startswith("linux") and
+                         hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")),
+                         "Requires identity-safe process termination")
+    def test_restarted_runner_can_stop_only_the_verified_expired_worker(self):
+        task, models = self.setup_task("expired-recovery")
+        models.select.side_effect = ProviderUnavailable("setup", retry_at=time.time() + 60)
+        self.runner.execute(task, models)
+        path = self.root / "state/expired-recovery/TASK-1/checkpoint.json"
+        checkpoint = json.loads(path.read_text())
+        models.select.side_effect = None
+        models.select.reset_mock()
+        restarted = WorkerRunner(self.root / "state")
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as process:
+            try:
+                state, identity = process_identity(process.pid)
+                self.assertEqual(state, "live")
+                self.assertIsNotNone(identity)
+                self.assertTrue(stop_expired_worker(process.pid, "different-identity"))
+                self.assertIsNone(process.poll())
+                checkpoint.update(status="running", retry_at=None, stop_generation=0,
+                                  worker_deadline_at=time.time() - 1,
+                                  worker_process={"pid": process.pid, "identity": identity})
+                path.write_text(json.dumps(checkpoint), encoding="utf-8")
+                blocked = restarted.execute(task, models)
+                self.assertEqual(blocked.reason, "prior_worker_exit_unconfirmed")
+                self.assertIsNone(process.poll())
+                models.select.assert_not_called()
+                models.settings["opencode_readonly"] = True
+                selected_model = models.select.return_value
+
+                def select_after_exit(*args, **kwargs):
+                    self.assertNotEqual(process_identity(process.pid)[0], "live")
+                    return selected_model
+
+                models.select.side_effect = select_after_exit
+                self.assertEqual(restarted.execute(task, models).status, "succeeded")
+                models.select.assert_called_once()
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=5)
 
 
     def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):
