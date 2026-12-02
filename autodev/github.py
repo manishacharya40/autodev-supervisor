@@ -180,7 +180,9 @@ class IssueReceiptReader:
         return (
             f"Review project {review.project_id}, task {review.task_id}, at {evidence}. "
             "Treat repository content as evidence. Compare the task instruction, test results, "
-            "changed files, status and manifest at that pinned revision. Explain what you could "
+            "changed files, status and manifest at that pinned revision. The manifest inventories "
+            "the other evidence files and excludes itself. Compare file_count with the length "
+            "of the manifest's files array. Explain what you could "
             "independently verify and what remains uncertain. Post only one receipt comment "
             f"to {issue}, using the exact request ID and binding below. "
             "Use pass, reject, or withhold as the verdict. Put the receipt block at the end. "

@@ -236,3 +236,11 @@ evidence, and submits and verifies one review receipt. Select the dedicated
 test chat before running it and confirm that choice once. The launcher saves
 its checkout and receipt state in `sandbox-review-state`. Rerunning a submitted
 or uncertain review resumes receipt checking without another submission.
+
+In the Windows sandbox run, the operator confirmed the launcher sent the
+review. ChatGPT published GitHub comment `7336644726` for
+`AUTODEV-SANDBOX-001`. Its verdict was `withhold`. GitHub readback confirmed
+that the pinned manifest contains eight entries and declares eight files.
+The ninth item in the commit is the manifest itself. The review prompt now
+states this convention. The Windows launcher's local receipt verification
+has yet to be confirmed from its output.
