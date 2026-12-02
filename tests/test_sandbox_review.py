@@ -1,10 +1,12 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from autodev.desktop import WindowsDesktop
 from autodev.sandbox import sandbox_conversation
-from autodev.sandbox_review import preflight_reader
+from autodev.sandbox_review import preflight_reader, run_worker
 
 
 class SandboxReviewTests(unittest.TestCase):
@@ -29,3 +31,30 @@ class SandboxReviewTests(unittest.TestCase):
               patch.object(WindowsDesktop, "_run_helper", return_value=completed) as run):
             self.assertEqual(WindowsDesktop.discover_open_chat(), url)
             run.assert_called_once_with({"discover": True})
+
+    def test_workflow_launcher_publishes_completed_worker_evidence_with_free_provider(self):
+        fixture = {"repository": "owner/sandbox", "branch": "pilot", "task": "TASK-1",
+                   "objective": "Read only", "evidence_root": "exchange"}
+        with (TemporaryDirectory() as temp, patch("autodev.sandbox_review.shutil.which") as which,
+              patch.dict("autodev.sandbox_review.os.environ", clear=True),
+              patch("autodev.sandbox_review.WorkerRunner") as runner,
+              patch("autodev.sandbox_review.OpenCodeModels") as models,
+              patch("autodev.sandbox_review.publish_readonly") as publish, patch("builtins.print")):
+            root = Path(temp)
+            executable = root / "opencode.exe"
+            executable.touch()
+            which.return_value = str(executable)
+            folder = root / "completed"
+            router, github = Mock(), Mock()
+
+            def execute(task, pool, *, publish):
+                self.assertEqual(task.task_id, "TASK-1")
+                self.assertIs(pool, models.return_value)
+                publish(task, folder)
+                return SimpleNamespace(status="review_queued")
+
+            runner.return_value.execute.side_effect = execute
+            result = run_worker(fixture, root, root / "checkout", "demo", router, github)
+            self.assertIs(result, publish.return_value)
+            self.assertEqual(models.call_args.args[1], "opencode")
+            self.assertEqual(publish.call_args.args[1:], (folder, "exchange", router, github))

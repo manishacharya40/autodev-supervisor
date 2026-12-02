@@ -250,6 +250,12 @@ test chat before running it and confirm that choice once. The launcher saves
 its checkout and receipt state in `sandbox-review-state`. Rerunning a submitted
 or uncertain review resumes receipt checking without another submission.
 
+A fixture with a read-only `objective` runs OpenCode before review. It
+uses a separate `sandbox-workflow-state` directory and requires a verified
+free OpenCode model. The same launcher publishes and verifies the resulting
+evidence before it sends the review. If AutoDev cannot locate OpenCode or
+verify free-model eligibility, the workflow stops with a diagnostic.
+
 In the Windows sandbox run, the operator confirmed the launcher sent the
 review. ChatGPT published GitHub comment `7336644726` for
 `AUTODEV-SANDBOX-001`. Its verdict was `withhold`. GitHub readback confirmed

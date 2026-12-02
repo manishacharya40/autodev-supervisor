@@ -4,12 +4,16 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
 from .desktop import WindowsDesktop
 from .github import Evidence, GitHubReader, IssueReceiptReader, _repository
+from .opencode_models import OpenCodeModels
+from .publication import publish_readonly
 from .routing import ReviewRouter, desktop_lock
+from .worker import WorkerRunner, WorkerTask
 
 
 def preflight_reader(github: GitHubReader, fixture: dict) -> IssueReceiptReader:
@@ -46,6 +50,38 @@ def checkout_evidence(fixture: dict, checkout: Path) -> None:
         raise ValueError("The existing sandbox checkout belongs to another repository.")
 
 
+def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
+               router: ReviewRouter, github: GitHubReader):
+    executable = os.environ.get("AUTODEV_OPENCODE_EXE") or shutil.which("opencode.exe")
+    if not executable:
+        executable = next((str(path) for path in (
+            Path.home() / ".opencode/bin/opencode.exe",
+            Path.home() / ".local/bin/opencode.exe",
+        ) if path.is_file()), None)
+    if not executable or not Path(executable).is_file() or Path(executable).suffix.casefold() != ".exe":
+        raise ValueError("The OpenCode Windows executable was not found. AutoDev did not start a model.")
+    settings = {"opencode_executable": str(Path(executable).resolve())}
+    models = OpenCodeModels(root / "model-health", "opencode", "sandbox-local", settings)
+    task = WorkerTask(project, fixture["task"], checkout, fixture["repository"], fixture["branch"], fixture["objective"])
+    runner = WorkerRunner(root / "workers", timeout=300, mode=router.project_mode,
+                          stop_generation=router.stop_generation)
+    review = None
+
+    def publish(completed, folder):
+        nonlocal review
+        print("OpenCode finished. Publishing the read-only evidence.", flush=True)
+        review = publish_readonly(completed, folder, fixture["evidence_root"], router, github)
+
+    print("Checking OpenCode for a verified free model.", flush=True)
+    result = runner.execute(task, models, publish=publish)
+    if result.status != "review_queued" or review is None:
+        detail = result.reason or result.status
+        if result.retry_at:
+            detail += f". Retry time: {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(result.retry_at))}"
+        raise RuntimeError(f"OpenCode did not complete the sandbox task. {detail}")
+    return review
+
+
 def run(fixture: dict, root: Path) -> bool:
     if os.name != "nt":
         raise RuntimeError("Run this pilot from the signed-in Windows desktop.")
@@ -72,8 +108,11 @@ def run(fixture: dict, root: Path) -> bool:
         elif existing["receipt_source"] != reader.source:
             raise ValueError("The saved sandbox receipt identity has changed.")
 
-        evidence = Evidence(reader.repository, fixture["branch"], checkout, fixture["evidence_root"])
-        review = evidence.enqueue(router, github, project, fixture["task"], fixture["commit"])
+        if fixture.get("objective"):
+            review = run_worker(fixture, root, checkout, project, router, github)
+        else:
+            evidence = Evidence(reader.repository, fixture["branch"], checkout, fixture["evidence_root"])
+            review = evidence.enqueue(router, github, project, fixture["task"], fixture["commit"])
         print("Verified the published evidence.", flush=True)
         desktop = WindowsDesktop(lambda item: reader.review_prompt(item, fixture["evidence_root"]))
         if router.status()[0]["state"] == "blocked":
@@ -103,7 +142,8 @@ def main() -> int:
     fixture_path = Path("sandbox-review.json")
     try:
         fixture = json.loads(fixture_path.read_text(encoding="utf-8-sig"))
-        return 0 if run(fixture, Path("sandbox-review-state").resolve()) else 1
+        state = "sandbox-workflow-state" if fixture.get("objective") else "sandbox-review-state"
+        return 0 if run(fixture, Path(state).resolve()) else 1
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"Sandbox test stopped. {exc}")
         return 1
