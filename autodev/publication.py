@@ -33,6 +33,10 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
                 "baseline": baseline, "repository": repo, "branch": task.branch, "objective": task.objective}
     if task.acceptance_criteria:
         expected["acceptance_criteria"] = list(task.acceptance_criteria)
+    if task.repair_paths:
+        expected["repair_paths"] = list(task.repair_paths)
+    if task.carry_from is not None:
+        expected["carry_from"] = task.carry_from
     if source["status"] != "succeeded" or source["identity"] != expected or not COMMIT.fullmatch(baseline):
         raise ValueError("Read-only publication requires the matching successful worker checkpoint")
     if approved_paths:
@@ -299,7 +303,8 @@ def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, mod
 
     files = {
         "instruction.json": document({"task_id": task.task_id, "objective": task.objective,
-                                      "acceptance_criteria": task.acceptance_criteria}),
+                                      "acceptance_criteria": task.acceptance_criteria,
+                                      "corrects_task": task.carry_from}),
         "status.json": document({"task_id": task.task_id, "status": "COMPLETED", "review_branch": task.branch,
                                  "evidence_path": bundle, "commit_after": baseline}),
         "commit_hash.txt": (baseline + "\n").encode("ascii"),

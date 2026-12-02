@@ -93,6 +93,7 @@ setupForm(projectDialog, "/api/projects", data => {
   }
   data.publish_worker_answer = data.publish_worker_answer === "on";
   data.allow_dynamic_readonly_corrections = data.allow_dynamic_readonly_corrections === "on";
+  data.allow_dynamic_code_corrections = data.allow_dynamic_code_corrections === "on";
   return data;
 });
 setupForm(handoverDialog, "/api/handover", data => data);

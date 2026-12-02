@@ -111,9 +111,11 @@ class Pilot:
             if project.get("publish_readonly") is not True or project["branch"].casefold() in {"main", "master"}:
                 raise ValueError("Standing dispatch requires a dedicated read-only publication branch")
             dynamic = project.get("allow_dynamic_readonly_corrections", False)
-            if type(dynamic) is not bool:
-                raise ValueError("Dynamic read-only corrections require an explicit boolean policy")
-            plan = StandingPlan(project["approved_readonly_plan"], dynamic_corrections=dynamic)
+            code_corrections = project.get("allow_dynamic_code_corrections", False)
+            if type(dynamic) is not bool or type(code_corrections) is not bool:
+                raise ValueError("Dynamic corrections require explicit boolean policies")
+            plan = StandingPlan(project["approved_readonly_plan"], dynamic_corrections=dynamic,
+                                code_corrections=code_corrections)
             for entry in plan.entries.values():
                 self._publication_paths(project, entry)
             policy = {field: project.get(field) for field in (
@@ -123,6 +125,8 @@ class Pilot:
             policy.update({field: project["opencode"].get(field) for field in ("provider", "credential_profile")})
             if dynamic:
                 policy["allow_dynamic_readonly_corrections"] = True
+            if code_corrections:
+                policy["allow_dynamic_code_corrections"] = True
             if project.get("required_source_paths"):
                 policy["required_source_paths"] = project["required_source_paths"]
             binding = json.dumps([plan.digest, policy], sort_keys=True)
@@ -253,7 +257,7 @@ class Pilot:
                     else:
                         job = {**entry, "publish_readonly": True, "publish_worker_answer": True,
                                "require_worker_report": True}
-                        task, models, publisher = self._worker_job(key, job)
+                        task, models, publisher = self._worker_job(key, job, standing=True)
                         report({"standing_plan": {"project": key, "task": task.task_id, "state": "starting"}})
                         result = runner.execute(task, models, publish=publisher)
                         if result.status in DIAGNOSIS_STATES and (
@@ -326,17 +330,22 @@ class Pilot:
             raise ValueError("Publication paths must be exact relative file names")
         if requested and (project.get("publish_changes") is not True or not set(requested).issubset(allowed)):
             raise ValueError("The job requests code publication outside the approved project policy")
+        if requested and project.get("allow_dynamic_code_corrections") is True:
+            reserved = project["evidence_root"].casefold()
+            if (not project.get("approved_checks") or any(
+                    not re.fullmatch(r"[A-Za-z0-9_. /-]+", path)
+                    or ".git" in path.casefold().split("/")
+                    or path.casefold() == reserved or path.casefold().startswith(reserved + "/")
+                    for path in requested)):
+                raise ValueError("Automated code correction needs literal source paths and approved checks")
         return tuple(sorted(set(requested)))
 
-    def _worker_job(self, key: str, job: dict):
+    def _worker_job(self, key: str, job: dict, *, standing: bool = False):
         project = self.projects[key]
         required = project.get("required_source_paths", [])
         if (not isinstance(required, list) or any(not isinstance(path, str) or _safe_path(path) != path
                                                   for path in required)):
             raise ValueError("Required source paths must be exact project-relative file names")
-        task = WorkerTask(key, job["task_id"], self.checkouts[key], project["repository"],
-                          project["branch"], job["objective"], tuple(job.get("acceptance_criteria", [])),
-                          tuple(required))
         config = project["opencode"]
         publish_evidence = project.get("publish_readonly") is True and job.get("publish_readonly") is True
         paths = self._publication_paths(project, job)
@@ -346,6 +355,13 @@ class Pilot:
         if (not isinstance(checks, list) or any(not isinstance(command, list) or not command
                 or any(not isinstance(arg, str) or not arg for arg in command) for command in checks)):
             raise ValueError("Approved checks must be argument arrays")
+        repair_paths = paths if standing and project.get("allow_dynamic_code_corrections") is True else ()
+        carry_from = job.get("carry_from") if standing else None
+        if carry_from and not repair_paths:
+            raise ValueError("Carrying edits requires approved code correction")
+        task = WorkerTask(key, job["task_id"], self.checkouts[key], project["repository"],
+                          project["branch"], job["objective"], tuple(job.get("acceptance_criteria", [])),
+                          tuple(required), repair_paths, carry_from)
         include_answer = (publish_evidence and project.get("publish_worker_answer") is True
                           and job.get("publish_worker_answer") is True)
         require_report = job.get("require_worker_report") is True

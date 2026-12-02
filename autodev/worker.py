@@ -8,13 +8,14 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import time
 from typing import Iterable
 from urllib.parse import urlsplit
 
 from . import model_failover as upstream
-from .github import TransientGitHubError
+from .github import MAX_FILE, TransientGitHubError
 from .opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from .process_identity import process_identity
 from .routing import ProjectMode, REPOSITORY, TASK, desktop_lock
@@ -81,6 +82,8 @@ class WorkerTask:
     objective: str
     acceptance_criteria: tuple[str, ...] = ()
     required_source_paths: tuple[str, ...] = ()
+    repair_paths: tuple[str, ...] = ()
+    carry_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,48 @@ class IncompleteTaskEvidence(ValueError):
     """The implementation or its test evidence needs corrective review."""
 
 
+def _draft_snapshot(task: WorkerTask, baseline: str) -> dict:
+    checkout = task.checkout.resolve()
+    if (_git(checkout, "rev-parse", "HEAD") != baseline
+            or _git(checkout, "symbolic-ref", "--short", "HEAD") != task.branch):
+        raise ValueError("Cannot carry a draft after the checkout baseline changed")
+    if _git(checkout, "diff", "--cached", "--name-only", "--ita-visible-in-index"):
+        raise ValueError("Cannot carry a draft with staged changes")
+    index = _git(checkout, "ls-files", "-v", "-z", strip=False)
+    if any(row[0] == "S" or row[0].islower() for row in index.split("\0") if row):
+        raise ValueError("Cannot carry a draft with hidden index paths")
+
+    files = {}
+    changed = _git(checkout, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", strip=False)
+    for row in changed.split("\0"):
+        if not row:
+            continue
+        name = row[3:]
+        if name not in task.repair_paths or row[:2] not in {" M", " D", "??"}:
+            raise ValueError("Cannot carry a draft with changes outside its approved files")
+        path = checkout / name
+        if path.resolve() != path or path.is_symlink():
+            raise ValueError("Cannot carry a draft containing symlinks or redirected paths")
+        if row[:2] == " D":
+            files[name] = None
+            continue
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_size > MAX_FILE:
+            raise ValueError("Cannot carry a draft containing non-regular or oversized files")
+        with path.open("rb") as stream:
+            data = stream.read(MAX_FILE + 1)
+        if len(data) != info.st_size:
+            raise ValueError("Cannot carry a draft that is changing")
+        files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "mode": stat.S_IMODE(info.st_mode)}
+    ignored = subprocess.run(
+        ["git", "-C", str(checkout), "check-ignore", "--", *task.repair_paths],
+        capture_output=True, timeout=10,
+    )
+    if ignored.returncode != 1:
+        raise ValueError("Cannot carry a draft with ignored approved files")
+    return {"baseline": baseline, "paths": list(task.repair_paths), "files": files}
+
+
 class WorkerRunner:
     def __init__(self, state_dir: Path, *, timeout: int = 1800, model_attempts: int | None = None,
                  mode: Callable[[str], ProjectMode] = lambda _project: ProjectMode.RUNNING,
@@ -163,6 +208,9 @@ class WorkerRunner:
                 publish: Callable[[WorkerTask, Path], None] | None = None) -> WorkerResult:
         if not TASK.fullmatch(task.project_id) or not TASK.fullmatch(task.task_id):
             raise ValueError("Invalid project or task ID")
+        if task.carry_from is not None and (
+                not TASK.fullmatch(task.carry_from) or task.carry_from == task.task_id or not task.repair_paths):
+            raise ValueError("Invalid draft source task")
         path = _check_checkout(task, self.state_dir)
         project = self.state_dir / task.project_id
         folder = project / task.task_id
@@ -209,7 +257,12 @@ class WorkerRunner:
                                 str(exc) if retry_at else "publication_retries_exhausted", retry_at)
         except IncompleteTaskEvidence as exc:
             detail = upstream.redact_secrets(str(exc))[:500]
-            upstream.atomic_write_json(diagnosis, {"detail": detail, "observed_at": upstream.utc_now()})
+            repair = None
+            if task.repair_paths and not (folder / "publication.json").exists():
+                terminal = json.loads((folder / "checkpoint.json").read_bytes())
+                repair = self._try_repair_snapshot(task, terminal["identity"]["baseline"], terminal.get("stop_generation"))
+            upstream.atomic_write_json(diagnosis, {"detail": detail, "observed_at": upstream.utc_now(),
+                                                   "repair_snapshot": repair})
             return WorkerResult(task, "evidence_missing", model, "publication_evidence_incomplete", detail=detail)
         except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
             upstream.atomic_write_json(folder / "publication_phase.json",
@@ -217,6 +270,40 @@ class WorkerRunner:
             raise
         retry_path.unlink(missing_ok=True)
         return WorkerResult(task, "review_queued", model)
+
+    def _try_repair_snapshot(self, task: WorkerTask, baseline: str, generation: int | None) -> dict | None:
+        if not task.repair_paths or generation is None or generation != self.stop_generation(task.project_id):
+            return None
+        try:
+            draft = _draft_snapshot(task, baseline)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        return {**draft, "stop_generation": generation}
+
+    def _verify_previous_draft(self, task: WorkerTask, folder: Path, identity: dict,
+                               generation: int) -> dict:
+        source = folder.parent / task.carry_from
+        try:
+            checkpoint = json.loads((source / "checkpoint.json").read_bytes())
+            previous = checkpoint["identity"]
+            baseline = identity["baseline"]
+            coordinates = ("project", "checkout", "repository", "branch", "baseline", "repair_paths")
+            if (previous["task"] != task.carry_from
+                    or any(previous.get(key) != identity.get(key) for key in coordinates)):
+                raise ValueError("The draft belongs to a different checkout or scope")
+            if checkpoint["status"] == "succeeded":
+                diagnosis = json.loads((source / "publication_diagnosis.json").read_bytes())
+                saved = diagnosis.get("repair_snapshot")
+            elif checkpoint["status"] in {"failed", "evidence_missing"}:
+                saved = checkpoint.get("repair_snapshot")
+            else:
+                saved = None
+            current = {**_draft_snapshot(task, baseline), "stop_generation": generation}
+            if saved != current:
+                raise ValueError("The failed task draft changed or needs manual reconciliation")
+            return current
+        except (OSError, KeyError, subprocess.SubprocessError) as exc:
+            raise ValueError("The failed task has no verifiable draft checkpoint") from exc
 
     def _execute(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path) -> WorkerResult:
         checkpoint = folder / "checkpoint.json"
@@ -230,6 +317,10 @@ class WorkerRunner:
                     "repository": task.repository.lower(), "branch": task.branch, "objective": task.objective}
         if task.acceptance_criteria:
             identity["acceptance_criteria"] = list(task.acceptance_criteria)
+        if task.repair_paths:
+            identity["repair_paths"] = list(task.repair_paths)
+        if task.carry_from is not None:
+            identity["carry_from"] = task.carry_from
         if old is not None:
             if type(old) is not dict or old.get("identity") != identity:
                 raise ValueError("Task already ran or needs crash reconciliation")
@@ -251,8 +342,23 @@ class WorkerRunner:
                         return WorkerResult(task, "crashed", old["model"], "worker_crash_needs_reconciliation")
                     raise ValueError("Task already ran or needs crash reconciliation")
                 recoveries += 1
-        if old is None and _git(path, "status", "--porcelain"):
-            raise ValueError("A new task needs a clean pilot worktree")
+        waiting_draft = None
+        admitted_generation = self.stop_generation(task.project_id) if task.repair_paths else None
+        if old is None:
+            if task.carry_from is not None:
+                waiting_draft = self._verify_previous_draft(task, folder, identity, admitted_generation)
+            elif task.repair_paths:
+                draft = _draft_snapshot(task, head)
+                if draft["files"]:
+                    raise ValueError("A new task needs a clean pilot worktree")
+                waiting_draft = {**draft, "stop_generation": admitted_generation}
+            elif _git(path, "status", "--porcelain"):
+                raise ValueError("A new task needs a clean pilot worktree")
+        elif task.repair_paths and old["status"] in {"provider_wait", "switching_models"}:
+            current = _draft_snapshot(task, head)
+            waiting_draft = {**current, "stop_generation": admitted_generation}
+            if old.get("waiting_draft") != waiting_draft:
+                raise ValueError("The worktree or stop generation changed during the retry wait")
 
         started_at = old.get("started_at") if old else None
         elapsed = old.get("worker_seconds", 0.0) if old else 0.0
@@ -275,7 +381,12 @@ class WorkerRunner:
                 record["worker_answer_sha256"] = hashlib.sha256(answer.read_bytes()).hexdigest()
             if state == "running" and owned:
                 record["worker_process"] = owned
+            if generation is not None:
                 record["stop_generation"] = generation
+            if task.repair_paths and state in {"failed", "evidence_missing"} and reason != "worker_launch_failed":
+                record["repair_snapshot"] = self._try_repair_snapshot(task, head, generation)
+            if task.repair_paths and state in {"provider_wait", "switching_models"}:
+                record["waiting_draft"] = waiting_draft
             upstream.atomic_write_json(checkpoint, record)
             return WorkerResult(task, state, model, reason, retry_at)
 
@@ -304,6 +415,8 @@ class WorkerRunner:
             if model_id in tried:
                 return save("provider_wait", None, "all_ready_free_models_tried", time.time() + 60)
             generation = self.stop_generation(task.project_id)
+            if task.repair_paths and waiting_draft != {**_draft_snapshot(task, head), "stop_generation": generation}:
+                raise ValueError("The worktree or stop generation changed before the worker could start")
             if self.mode(task.project_id) != ProjectMode.RUNNING:
                 if tried or old:
                     return save("provider_wait", model_id, "project_scheduling_paused")
@@ -330,7 +443,7 @@ class WorkerRunner:
 
             try:
                 exit_code, failure = self._run(task, models, path, folder, model_id,
-                                               bool(tried or old), generation, mark_running)
+                                               bool(tried or old or task.carry_from), generation, mark_running)
             except OperatorStopped:
                 finish_runtime()
                 return save("interrupted", model_id, "operator_stop_needs_reconciliation")
@@ -356,6 +469,8 @@ class WorkerRunner:
             models.record_model_failure(model, failure)
             switches.append({"model": model_id, "reason": failure.kind, "at": upstream.utc_now()})
             tried.add(model_id)
+            if task.repair_paths:
+                waiting_draft = self._try_repair_snapshot(task, head, generation)
             save("switching_models", model_id, failure.kind)
 
     def _run(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
@@ -363,6 +478,8 @@ class WorkerRunner:
         # Permission configuration helps constrain OpenCode. The pilot is scoped
         # to operator-approved sandbox worktrees; this is not an OS sandbox.
         edit_permission = "deny" if models.settings.get("opencode_readonly") is True else "allow"
+        if task.repair_paths and edit_permission == "allow":
+            edit_permission = {"*": "deny", **dict.fromkeys(task.repair_paths, "allow")}
         local_settings = {
             "model": model, "small_model": model, "enabled_providers": [models.provider],
             "permission": {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",

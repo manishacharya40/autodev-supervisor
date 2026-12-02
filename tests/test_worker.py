@@ -14,8 +14,10 @@ from unittest.mock import Mock, patch
 from autodev.model_failover import DiscoveryResult, ModelInfo, ProviderUnavailable, utc_now
 from autodev.github import TransientGitHubError
 from autodev.opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
-from autodev.routing import ReviewRouter
+from autodev.pilot import Pilot
+from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
+from autodev.standing import StandingPlan
 from autodev.worker import IncompleteTaskEvidence, WorkerRunner, WorkerTask
 
 
@@ -26,6 +28,31 @@ model = sys.argv[sys.argv.index("--model") + 1]
 assert config["model"] == config["small_model"] == model
 assert config["permission"]["*"] == "deny"
 started = time.time()
+if "check-overlap" in sys.argv[-1]:
+    launch_dir = Path.cwd().parent / "overlap-fixture"
+    (launch_dir / Path.cwd().name).touch()
+    deadline = time.monotonic() + 5
+    while len(list(launch_dir.iterdir())) < 3:
+        assert time.monotonic() < deadline, "Worker processes did not overlap"
+        time.sleep(0.02)
+if "finish-code-draft" in sys.argv[-1] or "create-code-draft" in sys.argv[-1]:
+    assert config["permission"]["edit"] == {"*": "deny", "draft.txt": "allow"}
+    target = Path("draft.txt")
+    if "finish-code-draft" in sys.argv[-1]:
+        assert target.read_bytes() == b"first fragment"
+        assert "Continue from the existing worktree" in sys.argv[-1]
+        target.write_bytes(b"first fragment plus correction")
+        for kind, part_type, fields in (
+            ("step_start", "step-start", {}),
+            ("text", "text", {"id": "final", "text": "I kept the original fragment and completed the approved change."}),
+            ("step_finish", "step-finish", {"reason": "stop"}),
+        ):
+            part = {"type": part_type, "messageID": "m", "sessionID": "s", **fields}
+            print(json.dumps({"type": kind, "sessionID": "s", "part": part}))
+        sys.exit(0)
+    assert not target.exists()
+    target.write_bytes(b"first fragment")
+    sys.exit(9)
 if "check-stdin-eof" in sys.argv[-1]:
     assert sys.stdin.read() == ""
 if "capture-answer" in sys.argv[-1]:
@@ -86,7 +113,8 @@ class WorkerTests(unittest.TestCase):
         return task, models
 
     def test_three_worker_processes_overlap_with_independent_logs(self):
-        batch = [self.setup_task(f"project-{number}") for number in range(3)]
+        (self.root / "overlap-fixture").mkdir()
+        batch = [self.setup_task(f"project-{number}", "check-overlap") for number in range(3)]
         results = self.runner.run_batch(batch, max_workers=3)
         self.assertEqual([result.status for result in results], ["succeeded"] * 3)
         intervals = [json.loads((self.root / "state" / task.project_id / "TASK-1" / "stdout.log").read_text())
@@ -152,6 +180,111 @@ class WorkerTests(unittest.TestCase):
         models.select.assert_called_once()
         publisher.assert_not_called()
 
+    def test_authenticated_correction_preserves_draft_across_restart_and_publishes_once(self):
+        net_task, _ = self.setup_task("repair")
+        checkout = net_task.checkout
+        remote = self.root / "remote.git"
+
+        def git(path, *args):
+            return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+        git(self.root, "init", "-q", "--bare", "-b", "sandbox", str(remote))
+        endpoint = f"https://github.com/{net_task.repository}.git"
+        git(checkout, "config", f"url.{remote.as_uri()}.pushInsteadOf", endpoint)
+        git(checkout, "push", endpoint, "HEAD:refs/heads/sandbox")
+        base = git(checkout, "rev-parse", "HEAD")
+
+        class PublishedRef:
+            def get(self, route):
+                if route.endswith("/git/ref/heads/sandbox"):
+                    return {"object": {"type": "commit", "sha": git(remote, "rev-parse", "refs/heads/sandbox")}}
+                raise AssertionError(route)
+
+        key = net_task.project_id
+        entries = [{"task_id": "TASK-1", "objective": "create-code-draft", "publish_paths": ["draft.txt"],
+                    "on_pass": "NEXT"},
+                   {"task_id": "NEXT", "objective": "Check the final task"}]
+        config = self.root / "pilot.json"
+        check = [sys.executable, "-c", "from pathlib import Path; assert Path('draft.txt').read_bytes() "
+                 "== b'first fragment plus correction'"]
+        config.write_text(json.dumps({"state": "pilot", "projects": [{
+            "id": key, "name": key, "repository": net_task.repository, "branch": "sandbox", "checkout": key,
+            "evidence_root": "exchange", "publish_readonly": True, "publish_changes": True,
+            "publish_worker_answer": True, "allow_dynamic_code_corrections": True,
+            "approved_code_paths": ["draft.txt"], "approved_checks": [check],
+            "conversation_url": sandbox_conversation(1, key),
+            "receipts": {"repository": "owner/reviews", "issue": 1, "author_id": 2, "app_id": 3},
+            "opencode": {"provider": "fixture", "credential_profile": "fixture",
+                         "settings": {"opencode_executable": sys.executable}},
+        }]}))
+        pilot = Pilot(config)
+        pilot.register()
+        plan = StandingPlan(entries, code_corrections=True)
+        started = []
+
+        def job(app, entry):
+            app.github = PublishedRef()
+            return app._worker_job(key, {**entry, "publish_readonly": True, "publish_worker_answer": True,
+                                        "require_worker_report": True}, standing=True)
+
+        def runner(app, **options):
+            return WorkerRunner(app.root / "workers", on_worker_start=lambda task, _: started.append(task.task_id),
+                                **options)
+
+        with patch.object(OpenCodeModels, "select", return_value=(SimpleNamespace(qualified_id="fixture/free"), "")):
+            task, models, publish = job(pilot, plan.next_task(pilot.router, key)[0])
+            failed = runner(pilot).execute(task, models, publish=publish)
+            self.assertEqual(failed.status, "failed")
+            draft = checkout / "draft.txt"
+            self.assertEqual(draft.read_bytes(), b"first fragment")
+            self.assertEqual(git(remote, "rev-parse", "refs/heads/sandbox"), base)
+            restarted = Pilot(config)
+            restarted.register()
+            self.assertEqual(runner(restarted).execute(task, models, publish=publish), failed)
+            request = restarted._queue_diagnosis(failed)
+            desktop = Mock()
+            desktop.submit.return_value = Delivery.SUBMITTED
+            restarted.router.pump_one(desktop)
+            restarted.router.record_receipt(Receipt(request, request.receipt_source, "diag", "reject",
+                                                    "finish-code-draft"))
+            self.assertEqual(StandingPlan(entries).next_task(restarted.router, key),
+                             (None, "no_approved_correction"))
+            static = StandingPlan([
+                {**entries[0], "on_reject": "STATIC"},
+                {"task_id": "STATIC", "objective": "Correct the draft", "publish_paths": ["draft.txt"]},
+                entries[1],
+            ], code_corrections=True)
+            self.assertEqual(static.next_task(restarted.router, key)[0]["carry_from"], "TASK-1")
+            correction, _ = plan.next_task(restarted.router, key)
+            self.assertEqual(correction["carry_from"], "TASK-1")
+            new, models, publish = job(restarted, correction)
+            self.assertEqual(new.repair_paths, ("draft.txt",))
+            draft.write_bytes(b"manual replacement")
+            with self.assertRaisesRegex(ValueError, "draft changed"):
+                runner(restarted).execute(new, models, publish=publish)
+            draft.write_bytes(b"first fragment")
+            unrelated = checkout / "unrelated.txt"
+            unrelated.touch()
+            with self.assertRaisesRegex(ValueError, "outside its approved files"):
+                runner(restarted).execute(new, models, publish=publish)
+            unrelated.unlink()
+            git(checkout, "add", "draft.txt")
+            with self.assertRaisesRegex(ValueError, "staged changes"):
+                runner(restarted).execute(new, models, publish=publish)
+            git(checkout, "reset", "-q", "--", "draft.txt")
+            with self.assertRaisesRegex(ValueError, "draft changed"):
+                runner(restarted, stop_generation=lambda _: 1).execute(new, models, publish=publish)
+            self.assertEqual(runner(restarted).execute(new, models, publish=publish).status, "review_queued")
+            self.assertEqual(runner(restarted).execute(new, models, publish=publish).status, "review_queued")
+        self.assertEqual(started, ["TASK-1", new.task_id])
+        outcome = restarted.router.pump_one(desktop)
+        self.assertEqual(outcome.task_id, new.task_id)
+        self.assertEqual(git(remote, "show", f"{outcome.evidence_commit}:draft.txt"), "first fragment plus correction")
+        instruction = json.loads(git(remote, "show", f"{outcome.evidence_commit}:exchange/tasks/{new.task_id}/instruction.json"))
+        self.assertEqual(instruction["corrects_task"], "TASK-1")
+        restarted.router.record_receipt(Receipt(outcome, outcome.receipt_source, "fixed", "pass"))
+        self.assertEqual(plan.next_task(restarted.router, key)[0]["task_id"], "NEXT")
+
     def test_ignored_required_source_is_reported_before_launch(self):
         task, models = self.setup_task("required-source")
         (task.checkout / "data").mkdir()
@@ -200,6 +333,35 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(restarted.execute(task, models, publish=publisher), result)
         publisher.assert_called_once()
         models.select.assert_called_once()
+
+    def test_capture_prepublication_draft_only_before_a_commit_is_prepared(self):
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared):
+                task, models = self.setup_task(f"prepublish-{prepared}")
+                task = replace(task, repair_paths=("draft.txt",))
+                draft = task.checkout / "draft.txt"
+
+                def write_draft(*_):
+                    draft.write_bytes(b"first fragment")
+                    return 0, None
+
+                def incomplete(_task, folder):
+                    if prepared:
+                        (folder / "publication.json").write_text("{}")
+                    raise IncompleteTaskEvidence("Evidence is incomplete.")
+
+                with patch.object(self.runner, "_run", side_effect=write_draft):
+                    self.assertEqual(self.runner.execute(task, models, publish=incomplete).status,
+                                     "evidence_missing")
+                correction = replace(task, task_id="FIX", objective="finish-code-draft", carry_from=task.task_id)
+                restarted = WorkerRunner(self.root / "state")
+                if prepared:
+                    with self.assertRaisesRegex(ValueError, "manual reconciliation"):
+                        restarted.execute(correction, models)
+                    self.assertEqual(draft.read_bytes(), b"first fragment")
+                else:
+                    self.assertEqual(restarted.execute(correction, models).status, "succeeded")
+                    self.assertEqual(draft.read_bytes(), b"first fragment plus correction")
 
     def test_timeout_keeps_a_sanitized_startup_stage(self):
         import os

@@ -337,10 +337,13 @@ def handler_for(config: Path):
                                          "settings": {"opencode_executable": body["executable"]}})
                 if "plan" in body:
                     dynamic = body.get("allow_dynamic_readonly_corrections") is True
-                    StandingPlan(body["plan"], dynamic_corrections=dynamic)
+                    code_corrections = body.get("allow_dynamic_code_corrections") is True
+                    StandingPlan(body["plan"], dynamic_corrections=dynamic, code_corrections=code_corrections)
                     project.update(approved_readonly_plan=body["plan"], publish_readonly=True)
                     if dynamic:
                         project["allow_dynamic_readonly_corrections"] = True
+                    if code_corrections:
+                        project["allow_dynamic_code_corrections"] = True
                 if body.get("publish_worker_answer") is True:
                     project["publish_worker_answer"] = True
                 if "code_policy" in body:

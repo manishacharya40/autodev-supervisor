@@ -54,10 +54,26 @@ existing state database.
 New plans may include `acceptance_criteria` on each task. A project can opt
 into `allow_dynamic_readonly_corrections` before its standing policy is
 bound. This permits up to two authenticated corrective objectives per
-read-only task when there is no predefined rejection path. For code tasks,
-use predefined authorized correction entries. The optional project
-`required_source_paths` list checks named source files against Git's
-tracked tree before launch.
+read-only task when there is no predefined rejection path. A separate
+`allow_dynamic_code_corrections` opt-in permits up to two authenticated
+corrections to a code task within the same exact approved file list and
+with the original approved test commands. Predefined rejection tasks can
+also inherit a draft when they have the same file scope. Enable this
+before binding the standing policy.
+
+If a worker exits with a failure or prepublication evidence is incomplete,
+AutoDev records eligible draft file hashes and modes along with the Git
+baseline and stop generation. A correction receives a new task ID. The
+original task stays in history. AutoDev checks the draft again immediately
+before launching the correction and keeps the original files in place.
+Staged, changed, out-of-scope or unverified drafts require reconciliation.
+A completed or possibly published revision follows the existing publication
+recovery flow. No automatic draft carry is attempted for a timeout or crash
+with unresolved process ownership. Draft checkpoints do not transfer
+unpublished file contents to another laptop.
+
+The optional project `required_source_paths` list checks named source files
+against Git's tracked tree before launch.
 
 The optional top-level `receipt_timeout_seconds` setting defaults to
 180 seconds. Overdue requests are flagged for reconciliation and the
