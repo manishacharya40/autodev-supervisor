@@ -39,6 +39,19 @@ public static class AutoDevWindow {
         if ($element.TryGetCurrentPattern($pattern, [ref]$value)) { return $value }
     }
 
+    function Get-ChatRoute([string]$address) {
+        # Ignore presentation-only suffixes and preserve the exact project path.
+        $pattern = '\A(?i:https://chatgpt\.com)(?<project>/g/g-p-[A-Za-z0-9-]+)?/c/(?<chat>[0-9A-Fa-f-]{36})/?(?:\?[^#\s]*)?(?:#[^\s]*)?\z'
+        if ($address -cnotmatch $pattern) { return }
+        $project = $Matches['project']
+        $chat = [Guid]::Empty
+        if (-not [Guid]::TryParseExact($Matches['chat'], 'D', [ref]$chat)) { return }
+        return "$project/c/$($chat.ToString('D'))"
+    }
+
+    $expectedRoute = Get-ChatRoute $request.conversation_url
+    if (-not $expectedRoute) { exit 4 }
+
     function Get-VerifiedDocument {
         if ([AutoDevWindow]::GetForegroundWindow() -ne $handle) {
             throw 'ChatGPT foreground window changed.'
@@ -47,14 +60,14 @@ public static class AutoDevWindow {
             foreach ($document in $window.FindAll($descendants, $documentCondition)) {
                 if ($document.Current.IsOffscreen) { continue }
                 $value = Get-Pattern $document $valuePattern
-                if ($value -and $value.Current.Value -match '^https://chatgpt\.com/(g/g-p-[A-Za-z0-9-]+/)?c/[0-9a-f-]{36}$') {
+                if ($value -and (Get-ChatRoute $value.Current.Value)) {
                     $document
                 }
             }
         )
         if ($candidates.Count -ne 1) { throw 'One visible conversation route could not be verified.' }
         $url = (Get-Pattern $candidates[0] $valuePattern).Current.Value
-        if ($url -cne $request.conversation_url) { throw 'The active conversation route does not match.' }
+        if ((Get-ChatRoute $url) -cne $expectedRoute) { throw 'The active conversation route does not match.' }
         return $candidates[0]
     }
 
@@ -73,7 +86,7 @@ public static class AutoDevWindow {
             foreach ($link in $window.FindAll($descendants, $linkCondition)) {
                 if ($link.Current.IsOffscreen -or -not $link.Current.IsEnabled) { continue }
                 $value = Get-Pattern $link $valuePattern
-                if ($value -and $value.Current.Value -ceq $request.conversation_url) { $link }
+                if ($value -and (Get-ChatRoute $value.Current.Value) -ceq $expectedRoute) { $link }
             }
         )
         if ($targets.Count -ne 1) { exit 4 }

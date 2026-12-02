@@ -205,3 +205,6 @@ From an extracted pilot package, `Inspect-Chat.cmd "<private-conversation-url>"`
 checks whether the signed-in native app exposes that exact conversation URL.
 Switch to the conversation within five seconds. The check reads no project
 config, writes no project state, and sends no message. Use a sandbox chat.
+The native route comparison accepts URL query strings, fragments, and a
+trailing slash as presentation details. It requires the configured private
+conversation UUID and exact project path.
