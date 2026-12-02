@@ -189,6 +189,11 @@ does not follow redirects, and does not expose it in the browser.
 Project Details shows the verified execution status and links to the worker
 session in Canvas. A Canvas outage does not stop the AutoDev review queue.
 
+The read adapter passed a live contract check against a temporary Agent
+Server 1.65.0 on Linux. It identified two distinct, idle conversations
+from separate workspaces and rejected an unknown conversation and an unset
+credential reference. The test made no model calls and did not run OpenCode.
+
 Still pending are embedded Canvas worker views, GitHub health and test
 telemetry, roadmap and defect tracking, and the Change Supervisor form.
 Keep these in the three-project acceptance checklist and add verified data
