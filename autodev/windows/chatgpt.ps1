@@ -40,6 +40,23 @@ public static class AutoDevWindow {
         if ($element.TryGetCurrentPattern($pattern, [ref]$value)) { return $value }
     }
 
+    function Get-Composer($document) {
+        $editCondition = [System.Windows.Automation.PropertyCondition]::new(
+            $typeProperty, [System.Windows.Automation.ControlType]::Edit)
+        $editorCondition = [System.Windows.Automation.OrCondition]::new($editCondition, $documentCondition)
+        $names = @('Ask ChatGPT', 'Ask anything', 'Work with ChatGPT', 'Message ChatGPT', 'Chat with ChatGPT')
+        $visible = @($document.FindAll($descendants, $editorCondition) | Where-Object {
+            -not $_.Current.IsOffscreen -and $_.Current.IsEnabled
+        })
+        $editors = @($visible | Where-Object { $_.Current.AutomationId -ceq 'prompt-textarea' })
+        if ($editors.Count -eq 0) {
+            $editors = @($visible | Where-Object { $_.Current.Name -in $names })
+        }
+        if ($editors.Count -eq 0) { exit 6 }
+        if ($editors.Count -gt 1) { exit 7 }
+        return $editors[0]
+    }
+
     function Get-ChatRoute([string]$address) {
         # Ignore presentation-only suffixes and preserve the exact project path.
         $pattern = '\A(?i:https://chatgpt\.com)(?<project>/g/g-p-[A-Za-z0-9-]+)?/c/(?<chat>[0-9A-Fa-f-]{36})/?(?:\?[^#\s]*)?(?:#[^\s]*)?\z'
@@ -103,19 +120,19 @@ public static class AutoDevWindow {
         if (-not $document) { exit 4 }
     }
 
-    $byId = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'prompt-textarea')
-    $editors = @($document.FindAll($descendants, $byId) |
-        Where-Object { -not $_.Current.IsOffscreen -and $_.Current.IsEnabled })
-    if ($editors.Count -ne 1) { exit 4 }
-    $editorId = $editors[0].GetRuntimeId() -join ':'
+    $editor = Get-Composer $document
+    $editorId = $editor.GetRuntimeId() -join ':'
     $documentId = $document.GetRuntimeId() -join ':'
     if (-not $editorId -or -not $documentId) { exit 4 }
-    $composer = Get-Pattern $editors[0] $valuePattern
-    if (-not $composer -or $composer.Current.IsReadOnly -or
-        -not [string]::IsNullOrWhiteSpace($composer.Current.Value)) { exit 4 }
 
-    if (((Get-VerifiedDocument).GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
+    $document = Get-VerifiedDocument
+    if (($document.GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
+    $editor = Get-Composer $document
+    if (($editor.GetRuntimeId() -join ':') -cne $editorId) { exit 4 }
+    $composer = Get-Pattern $editor $valuePattern
+    if (-not $composer -or $composer.Current.IsReadOnly) { exit 8 }
+    if (-not [string]::IsNullOrEmpty($composer.Current.Value)) { exit 9 }
+
     $composer.SetValue([string]$request.prompt)
     $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
         $typeProperty, [System.Windows.Automation.ControlType]::Button)
@@ -134,10 +151,9 @@ public static class AutoDevWindow {
     $send = Get-Pattern $buttons[0] $invokePattern
     if (-not $send) { exit 4 }
     $document = Get-VerifiedDocument
-    $verifiedEditors = @($document.FindAll($descendants, $byId) |
-        Where-Object { -not $_.Current.IsOffscreen -and $_.Current.IsEnabled })
-    if (($document.GetRuntimeId() -join ':') -cne $documentId -or $verifiedEditors.Count -ne 1 -or
-        ($verifiedEditors[0].GetRuntimeId() -join ':') -cne $editorId -or
+    if (($document.GetRuntimeId() -join ':') -cne $documentId -or
+        ((Get-Composer $document).GetRuntimeId() -join ':') -cne $editorId -or
+        $composer.Current.Value -cne $request.prompt -or
         -not $buttons[0].Current.IsEnabled -or $buttons[0].Current.IsOffscreen) { exit 4 }
     $invoking = $true
     $send.Invoke()

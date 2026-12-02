@@ -53,3 +53,21 @@ class PilotTests(unittest.TestCase):
             payload = json.loads(run.call_args.kwargs["env"]["AUTODEV_CHATGPT_REQUEST"])
             self.assertEqual(payload["conversation_url"], self.project["conversation_url"])
             self.assertTrue(payload["inspect"])
+
+    def test_windows_adapter_reports_composer_blockers_without_exposing_input(self):
+        desktop = WindowsDesktop(lambda _: "")
+        with (patch("autodev.desktop.WINDOWS", True),
+              patch.dict("autodev.desktop.os.environ", {"SystemRoot": str(self.root)}),
+              patch("autodev.desktop.subprocess.run") as run):
+            for code, reason in (
+                (6, "no recognized visible composer"),
+                (7, "multiple matching composers"),
+                (8, "does not expose writable text"),
+                (9, "already contains a draft"),
+            ):
+                with self.subTest(code=code), self.assertLogs("autodev.desktop", "WARNING") as logs:
+                    run.return_value = subprocess.CompletedProcess([], code, stdout=b"private text")
+                    outcome = desktop._invoke(self.project["conversation_url"], "private text", inspect=False)
+                    self.assertEqual(outcome, Delivery.BLOCKED_BEFORE_SEND)
+                    self.assertIn(reason, logs.output[0])
+                    self.assertNotIn("private text", logs.output[0])

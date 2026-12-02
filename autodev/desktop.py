@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,12 @@ from .routing import Delivery, Review, conversation_identity
 
 
 WINDOWS = os.name == "nt"
+COMPOSER_BLOCKERS = {
+    6: "The verified conversation has no recognized visible composer.",
+    7: "The verified conversation has multiple matching composers.",
+    8: "The verified composer does not expose writable text through Windows accessibility.",
+    9: "The verified composer already contains a draft.",
+}
 
 
 class WindowsDesktop:
@@ -42,6 +49,11 @@ class WindowsDesktop:
             return Delivery.UNCERTAIN
         if result.returncode == 0:
             return Delivery.SUBMITTED
+        if result.returncode in COMPOSER_BLOCKERS:
+            logging.getLogger(__name__).warning(
+                "Stopped before Send. %s", COMPOSER_BLOCKERS[result.returncode]
+            )
+            return Delivery.BLOCKED_BEFORE_SEND
         if result.returncode == 4:
             return Delivery.BLOCKED_BEFORE_SEND
         return Delivery.UNCERTAIN
