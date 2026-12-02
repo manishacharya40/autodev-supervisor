@@ -41,6 +41,22 @@ The prototype borrows reservation, checkpoint, and lock behavior from the ATM
 Pro audit of commit `0a9acdab41cf73326b8cdf2e7186014af12c2d12`. It shares no
 source files, credentials, checkout, processes or state with that installation.
 
+## OpenCode model selection
+
+The model discovery, zero-cost eligibility, cooldown, and checkpoint routines
+come from `tools/supervisor_bridge/model_failover.py` at ATM Pro source commit
+`0a9acdab41cf73326b8cdf2e7186014af12c2d12`, Git blob
+`c3622be08d661e44058f3c42b59134640981d455`. The original module is preserved.
+
+The AutoDev model-pool adapter requires a refreshed verbose model catalog and
+rejects paid or unverified candidates. Persisted model health is shared by
+projects configured with the same provider and credential profile. A confirmed
+account quota holds selections on that profile until its recorded retry time,
+while other profiles can proceed. A generic throttling message is insufficient
+to establish account-wide quota. Live provider-specific quota classification
+and the worker launch loop still need integration. The tests use fixtures and
+make no provider calls.
+
 ## Live acceptance gate
 
 Use three unrelated sandbox repositories and private ChatGPT conversations.
@@ -52,6 +68,6 @@ send, and a handover with a stale response. Require three correctly routed live
 reviews before enabling dispatch.
 
 This build has no live ChatGPT, GitHub or OpenCode adapter, desktop UI, installer,
-resource scheduler, or free-model management. Windows and real concurrent
+or resource scheduler. Windows and real concurrent
 worker execution require separate acceptance. Run the first live test in a
 sandbox with accounts and conversation bindings authorized for that purpose.
