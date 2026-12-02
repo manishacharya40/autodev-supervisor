@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,42 @@ class PilotTests(unittest.TestCase):
     def pilot(self, state="state"):
         self.config.write_text(json.dumps({"state": state, "projects": [self.project]}), encoding="utf-8")
         return Pilot(self.config)
+
+    def test_watch_drains_ready_reviews_while_github_receipt_poll_is_pending(self):
+        pilot = self.pilot()
+        pilot.register()
+        configured = pilot.projects["example"]
+        pilot.router.register("second", "Second", "sandbox/second",
+                              sandbox_conversation(2, "second"), "test-receipts")
+        first = pilot.router.enqueue("example", "JOB-1", configured["repository"], "1" * 40)
+        second = pilot.router.enqueue("second", "JOB-2", "sandbox/second", "2" * 40)
+        polling = Event()
+        release_poll = Event()
+        self.addCleanup(release_poll.set)
+
+        def delayed_poll():
+            polling.set()
+            release_poll.wait(5)
+            return {}
+
+        def submit(request):
+            self.assertTrue(polling.wait(2))
+            self.assertFalse(release_poll.is_set())
+            return Delivery.SUBMITTED
+
+        with (patch.object(pilot, "poll", side_effect=delayed_poll),
+              patch.object(pilot.desktop, "submit", side_effect=submit) as send,
+              patch("autodev.pilot.time.sleep", side_effect=KeyboardInterrupt) as idle,
+              patch("builtins.print") as output,
+              self.assertRaises(KeyboardInterrupt)):
+            pilot.serve()
+
+        release_poll.set()
+        self.assertEqual([call.args[0] for call in send.call_args_list], [first, second])
+        self.assertEqual(pilot.router.review_state(second.request_id), "submitted")
+        idle.assert_called_once_with(3)
+        self.assertEqual([json.loads(call.args[0])["attempted"]["state"] for call in output.call_args_list],
+                         ["submitted", "submitted"])
 
     def test_restart_preserves_binding_and_rejects_changed_receipt_source(self):
         self.pilot().register()

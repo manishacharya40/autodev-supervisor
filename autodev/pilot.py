@@ -4,7 +4,9 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
+from threading import Event, Lock, Thread
 import time
 
 from .desktop import WindowsDesktop
@@ -72,19 +74,40 @@ class Pilot:
     def serve(self, interval: int = 10) -> None:
         if not 3 <= interval <= 300:
             raise ValueError("Review polling interval must be between 3 and 300 seconds")
-        while True:
-            event = self.poll()
-            try:
-                request = self.router.pump_one(self.desktop)
-            except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-                event["submission_error"] = str(exc)
-            else:
-                if request:
-                    event["attempted"] = {"project": request.project_id, "task": request.task_id,
-                                          "request": request.request_id}
-            if any(event.values()):
+        stop = Event()
+        output = Lock()
+
+        def report(event: dict) -> None:
+            with output:
                 print(json.dumps(event), flush=True)
-            time.sleep(interval)
+
+        def watch_receipts() -> None:
+            while not stop.is_set():
+                try:
+                    event = self.poll()
+                except (OSError, sqlite3.Error) as exc:
+                    event = {"receipt_poll_error": str(exc)}
+                if any(event.values()):
+                    report(event)
+                stop.wait(interval)
+
+        receipts = Thread(target=watch_receipts, name="autodev-receipts", daemon=True)
+        receipts.start()
+        try:
+            while True:
+                try:
+                    request = self.router.pump_one(self.desktop)
+                except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                    report({"submission_error": str(exc)})
+                else:
+                    if request:
+                        report({"attempted": {"project": request.project_id, "task": request.task_id,
+                                              "request": request.request_id,
+                                              "state": self.router.review_state(request.request_id)}})
+                        continue
+                time.sleep(3)
+        finally:
+            stop.set()
 
     def work(self, queue: Path, max_workers: int) -> list[dict]:
         jobs = json.loads(queue.read_text(encoding="utf-8-sig"))

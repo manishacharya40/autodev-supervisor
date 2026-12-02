@@ -154,6 +154,9 @@ review submissions and excludes it from newly prepared worker batches.
 
 ## Local control center
 
+See the [OpenHands assessment](docs/openhands-assessment.md) for verified
+integration boundaries and priorities for continuous operation.
+
 Run `python -m autodev.dashboard --config pilot.local.json` from the AutoDev
 directory and open `http://127.0.0.1:8787`. The dashboard shows every
 configured project, separate worker and supervisor states, review counts,
@@ -214,8 +217,8 @@ A read-only inline Windows check matched one visible native conversation
 to its private browser URL after normalizing the address. The operator then
 reported receiving `AUTODEV OK` from the packaged `feb0814` one-shot send
 on the code laptop. This verifies one selected conversation and one live
-desktop send. A live GitHub review receipt and automatic conversation
-switching still need separate acceptance.
+desktop send. The live receipt result is recorded below. Automatic
+conversation switching still needs separate acceptance.
 
 The sender verifies the exact visible conversation through UI Automation.
 It uses the ATM Pro launcher's native

@@ -377,6 +377,13 @@ class ReviewRouter:
                 ORDER BY r.sequence
             """)]
 
+    def review_state(self, request_id: str) -> str:
+        with closing(sqlite3.connect(self.database)) as db:
+            row = db.execute("SELECT state FROM reviews WHERE request_id=?", (request_id,)).fetchone()
+            if row is None:
+                raise ValueError("Unknown review request")
+            return row[0]
+
     def status(self) -> list[dict]:
         with closing(sqlite3.connect(self.database)) as db:
             db.row_factory = sqlite3.Row
