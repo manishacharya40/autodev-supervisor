@@ -13,7 +13,8 @@ const supervisorLabels = {
   uncertain: ["Awaiting receipt confirmation", "wait"], reviewed: ["Reviewed", "good"]
 };
 const workerLabels = {
-  running: ["Run started", ""], provider_wait: ["Waiting for model", "wait"],
+  starting: ["Starting worker", "wait"], running: ["Run started", ""],
+  switching_models: ["Switching models", "wait"], provider_wait: ["Waiting for model", "wait"],
   succeeded: ["Worker finished", "good"], failed: ["Failed", "error"],
   interrupted: ["Interrupted", "error"], blocked: ["Blocked", "error"]
 };
@@ -120,6 +121,17 @@ function renderProject(project, open) {
   if (review?.evidence_commit) details.append(node("p", `Evidence commit: ${review.evidence_commit}`, "meta"));
   if (review?.receipt_id) details.append(node("p", `Receipt ID: ${review.receipt_id}`, "meta"));
   if (checkpoint?.reason) details.append(node("p", `Worker checkpoint: ${checkpoint.reason}`, "meta"));
+  if (checkpoint?.started_at) details.append(node("p", `Worker started ${date(checkpoint.started_at)}`, "meta"));
+  if (Number.isFinite(checkpoint?.worker_seconds)) {
+    details.append(node("p", `Recorded worker time: ${Math.round(checkpoint.worker_seconds)} seconds`, "meta"));
+  }
+  if (checkpoint?.model_failures?.length) {
+    const list = node("ul");
+    for (const change of checkpoint.model_failures.slice(-8).reverse()) {
+      list.append(node("li", `${date(change.at)} · ${change.model} · ${change.reason}`, "meta"));
+    }
+    details.append(list);
+  }
   const canvas = project.canvas;
   if (canvas) {
     const panel = node("section", null, "canvas");

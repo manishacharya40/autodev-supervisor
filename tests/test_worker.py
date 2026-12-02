@@ -77,6 +77,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(models.record_model_failure.call_args.args[1].kind, "quota")
         self.assertEqual((task.checkout / "partial.txt").read_text(), "saved fragment")
         self.assertEqual(len((self.root / "state/switch/TASK-1/stdout.log").read_text().splitlines()), 2)
+        checkpoint = json.loads((self.root / "state/switch/TASK-1/checkpoint.json").read_text())
+        self.assertEqual(checkpoint["model_failures"][0]["model"], "fixture/first")
+        self.assertGreater(checkpoint["worker_seconds"], 0)
+        self.assertIsNotNone(checkpoint["started_at"])
 
     def test_provider_wait_is_checkpointed_and_does_not_launch(self):
         task, models = self.setup_task("waiting")

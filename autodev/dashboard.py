@@ -37,7 +37,9 @@ def _latest_worker(root: Path, project_id: str) -> dict | None:
         return None
     updated, task, data = max(checkpoints, key=lambda entry: entry[:2])
     return {"task": task, "status": data.get("status"), "model": data.get("model"),
-            "reason": data.get("reason"), "retry_at": data.get("retry_at"), "updated_at": updated.isoformat()}
+            "reason": data.get("reason"), "retry_at": data.get("retry_at"), "updated_at": updated.isoformat(),
+            "started_at": data.get("started_at"), "worker_seconds": data.get("worker_seconds"),
+            "model_failures": data.get("model_failures", [])}
 
 
 def _read_reviews(database: Path) -> dict:

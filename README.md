@@ -157,7 +157,7 @@ review submissions and excludes it from newly prepared worker batches.
 Run `python -m autodev.dashboard --config pilot.local.json` from the AutoDev
 directory and open `http://127.0.0.1:8787`. The dashboard shows every
 configured project, separate worker and supervisor states, review counts,
-provider waits, and recent review activity from checkpoints. A worker
+provider waits, model switches, recorded worker time, and recent review activity from checkpoints. A worker
 checkpoint reports a recorded state, with no claim of live process status.
 
 Register the sandbox projects with the pilot's `init` command. Project and

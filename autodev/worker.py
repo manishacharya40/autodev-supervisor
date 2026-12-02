@@ -113,11 +113,16 @@ class WorkerRunner:
         if old is None and _git(path, "status", "--porcelain"):
             raise ValueError("A new task needs a clean pilot worktree")
 
+        started_at = old.get("started_at") if old else None
+        elapsed = old.get("worker_seconds", 0.0) if old else 0.0
+        switches = list(old.get("model_failures", [])) if old else []
+
         def save(state: str, model: str | None, reason: str | None = None,
                  retry_at: float | None = None) -> WorkerResult:
             upstream.atomic_write_json(checkpoint, {
                 "identity": identity, "status": state, "model": model,
                 "reason": reason, "retry_at": retry_at, "updated_at": upstream.utc_now(),
+                "started_at": started_at, "worker_seconds": elapsed, "model_failures": switches,
             })
             return WorkerResult(task, state, model, reason, retry_at)
 
@@ -133,29 +138,49 @@ class WorkerRunner:
             except upstream.ModelDiscoveryError:
                 return save("provider_wait", None, "model_discovery_failed", time.time() + 60)
             model_id = model.qualified_id
-            if self.mode(task.project_id) != ProjectMode.RUNNING:
-                return WorkerResult(task, "blocked", None, "project_not_running")
             generation = self.stop_generation(task.project_id)
             if self.mode(task.project_id) != ProjectMode.RUNNING:
+                if tried or old:
+                    return save("provider_wait", model_id, "project_scheduling_paused")
                 return WorkerResult(task, "blocked", None, "project_not_running")
-            save("running", model_id)
+            save("starting", model_id)
+            run_started = None
+
+            def mark_running():
+                nonlocal started_at, run_started
+                started_at = started_at or upstream.utc_now()
+                run_started = time.monotonic()
+                save("running", model_id)
+
+            def finish_runtime():
+                nonlocal elapsed
+                if run_started is not None:
+                    elapsed += time.monotonic() - run_started
+
             try:
-                exit_code, failure = self._run(task, models, path, folder, model_id, bool(tried or old), generation)
+                exit_code, failure = self._run(task, models, path, folder, model_id,
+                                               bool(tried or old), generation, mark_running)
             except OperatorStopped:
+                finish_runtime()
                 return save("interrupted", model_id, "operator_stop_needs_reconciliation")
             except subprocess.TimeoutExpired:
+                finish_runtime()
                 return save("interrupted", model_id, "worker_timeout_needs_reconciliation")
             except OSError:
+                finish_runtime()
                 return save("failed", model_id, "worker_launch_failed")
+            finish_runtime()
             if failure is None:
                 return save("succeeded" if not exit_code else "failed", model_id,
                             None if not exit_code else f"OpenCode exit code {exit_code}")
             models.record_model_failure(model, failure)
+            switches.append({"model": model_id, "reason": failure.kind, "at": upstream.utc_now()})
+            save("switching_models", model_id, failure.kind)
             tried.add(model_id)
         return save("provider_wait", model_id, "model_switch_limit", time.time() + 60)
 
     def _run(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
-             model: str, resumed: bool, generation: int):
+             model: str, resumed: bool, generation: int, on_start: Callable[[], None]):
         # Permission configuration helps constrain OpenCode. The pilot is scoped
         # to operator-approved sandbox worktrees; this is not an OS sandbox.
         local_settings = {
@@ -173,6 +198,7 @@ class WorkerRunner:
             deadline = time.monotonic() + self.timeout
             with subprocess.Popen(command, cwd=path, env=env, stdout=stdout, stderr=stderr) as process:
                 try:
+                    on_start()
                     while process.poll() is None:
                         if (self.mode(task.project_id) == ProjectMode.STOPPED
                                 or self.stop_generation(task.project_id) != generation):
