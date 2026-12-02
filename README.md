@@ -166,7 +166,15 @@ redacts recognized secret formats, and checks the saved answer against
 the worker checkpoint before adding it to the evidence manifest. This
 option is intended for tasks whose answers are approved for the destination.
 Rerunning the same batch after an interrupted handoff resumes the saved
-publication. Live Windows publication of the answer remains to be verified.
+publication.
+
+The Windows run of `AUTODEV-OPENCODE-005` published OpenCode's answer,
+`autodev-sandbox`. The review confirmed it matched the README title, and
+the launcher verified the resulting GitHub receipt. Independent GitHub
+readback verified the byte sizes and SHA-256 hashes of all nine files
+listed in the manifest. The review withheld full compliance acceptance
+because the evidence did not prove the worker's complete execution history.
+[Evidence commit](https://github.com/manishacharya40/autodev-sandbox/commit/c258f6de442a157f025ce6e8614a168045ab3668) · [Review receipt](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7338461638)
 
 ## Local control center
 
