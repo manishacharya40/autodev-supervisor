@@ -1,0 +1,27 @@
+{
+  "state": "runtime",
+  "projects": [
+    {
+      "id": "sandbox-one",
+      "name": "Sandbox One",
+      "repository": "OWNER/sandbox-one",
+      "checkout": "../sandbox-one",
+      "branch": "development",
+      "evidence_root": "exchange",
+      "conversation_url": "https://chatgpt.com/g/g-p-project-one/c/00000000-0000-0000-0000-000000000001",
+      "receipts": {
+        "repository": "OWNER/sandbox-receipts",
+        "issue": 1,
+        "author_id": 1,
+        "app_id": 1
+      },
+      "opencode": {
+        "provider": "opencode",
+        "credential_profile": "local-open-code",
+        "settings": {
+          "opencode_executable": "C:/path/to/opencode.exe"
+        }
+      }
+    }
+  ]
+}

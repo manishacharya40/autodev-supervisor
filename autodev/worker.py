@@ -1,0 +1,184 @@
+"""Bounded OpenCode worker execution in explicitly configured pilot checkouts."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+from typing import Iterable
+from urllib.parse import urlsplit
+
+from . import model_failover as upstream
+from .opencode_models import OpenCodeModels
+from .routing import REPOSITORY, TASK, desktop_lock
+
+
+@dataclass(frozen=True)
+class WorkerTask:
+    project_id: str
+    task_id: str
+    checkout: Path
+    repository: str
+    branch: str
+    objective: str
+
+
+@dataclass(frozen=True)
+class WorkerResult:
+    task: WorkerTask
+    status: str
+    model: str | None
+    reason: str | None = None
+    retry_at: float | None = None
+
+
+def _origin_repository(url: str) -> str:
+    if url.startswith("git@github.com:"):
+        return url.removeprefix("git@github.com:").removesuffix(".git").lower()
+    parsed = urlsplit(url)
+    if parsed.scheme == "https" and parsed.netloc.lower() == "github.com" and not parsed.query and not parsed.fragment:
+        return parsed.path.lstrip("/").removesuffix(".git").lower()
+    raise ValueError("Pilot checkout must use a GitHub origin")
+
+
+def _git(path: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(path), *args], capture_output=True, text=True,
+        timeout=10, check=True,
+    ).stdout.strip()
+
+
+def _check_checkout(task: WorkerTask, state: Path) -> Path:
+    path = task.checkout.resolve()
+    if state.is_relative_to(path) or path.is_relative_to(state):
+        raise ValueError("Worker state and checkout must be separate")
+    if not REPOSITORY.fullmatch(task.repository) or not task.objective.strip():
+        raise ValueError("Worker needs a registered repository and objective")
+
+    if Path(_git(path, "rev-parse", "--show-toplevel")).resolve() != path:
+        raise ValueError("Worker checkout must be its Git worktree root")
+    if _origin_repository(_git(path, "remote", "get-url", "origin")) != task.repository.lower():
+        raise ValueError("Git origin does not match the registered repository")
+    if _git(path, "symbolic-ref", "--short", "HEAD") != task.branch:
+        raise ValueError("Worker checkout is on a different branch")
+    return path
+
+
+class WorkerRunner:
+    def __init__(self, state_dir: Path, *, timeout: int = 1800, model_attempts: int = 3) -> None:
+        if not 1 <= timeout <= 86400 or not 1 <= model_attempts <= 10:
+            raise ValueError("Worker timeout or model attempts is out of range")
+        self.state_dir = state_dir.resolve()
+        self.timeout = timeout
+        self.model_attempts = model_attempts
+
+    def execute(self, task: WorkerTask, models: OpenCodeModels) -> WorkerResult:
+        if not TASK.fullmatch(task.project_id) or not TASK.fullmatch(task.task_id):
+            raise ValueError("Invalid project or task ID")
+        path = _check_checkout(task, self.state_dir)
+        project = self.state_dir / task.project_id
+        folder = project / task.task_id
+        folder.mkdir(parents=True, exist_ok=True)
+        checkout_key = hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()
+        lock_dir = self.state_dir / "checkout-locks"
+        lock_dir.mkdir(exist_ok=True)
+        with desktop_lock(project / "worker.lock"), desktop_lock(lock_dir / f"{checkout_key}.lock"):
+            return self._execute(task, models, path, folder)
+
+    def _execute(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path) -> WorkerResult:
+        checkpoint = folder / "checkpoint.json"
+        try:
+            old = json.loads(checkpoint.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            old = None
+        if old is not None and (type(old) is not dict or old.get("status") != "provider_wait"):
+            raise ValueError("Task already ran or needs crash reconciliation")
+        head = _git(path, "rev-parse", "HEAD")
+        identity = {"project": task.project_id, "task": task.task_id, "checkout": str(path), "baseline": head,
+                    "repository": task.repository.lower(), "branch": task.branch, "objective": task.objective}
+        if old is not None and old.get("identity") != identity:
+            raise ValueError("Task or Git baseline changed since its previous checkpoint")
+        if old is None and _git(path, "status", "--porcelain"):
+            raise ValueError("A new task needs a clean pilot worktree")
+
+        def save(state: str, model: str | None, reason: str | None = None,
+                 retry_at: float | None = None) -> WorkerResult:
+            upstream.atomic_write_json(checkpoint, {
+                "identity": identity, "status": state, "model": model,
+                "reason": reason, "retry_at": retry_at, "updated_at": upstream.utc_now(),
+            })
+            return WorkerResult(task, state, model, reason, retry_at)
+
+        if old and old.get("retry_at") is not None and time.time() < old["retry_at"]:
+            return WorkerResult(task, "provider_wait", old["model"], old["reason"], old["retry_at"])
+
+        tried: set[str] = set()
+        for _ in range(self.model_attempts):
+            try:
+                model, _reason = models.select(tried=tried)
+            except upstream.ProviderUnavailable as exc:
+                return save("provider_wait", None, exc.reason, exc.retry_at or (time.time() + 60))
+            except upstream.ModelDiscoveryError:
+                return save("provider_wait", None, "model_discovery_failed", time.time() + 60)
+            model_id = model.qualified_id
+            save("running", model_id)
+            try:
+                exit_code, failure = self._run(task, models, path, folder, model_id, bool(tried or old))
+            except subprocess.TimeoutExpired:
+                return save("interrupted", model_id, "worker_timeout_needs_reconciliation")
+            except OSError:
+                return save("failed", model_id, "worker_launch_failed")
+            if failure is None:
+                return save("succeeded" if not exit_code else "failed", model_id,
+                            None if not exit_code else f"OpenCode exit code {exit_code}")
+            models.record_model_failure(model, failure)
+            tried.add(model_id)
+        return save("provider_wait", model_id, "model_switch_limit", time.time() + 60)
+
+    def _run(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
+             model: str, resumed: bool):
+        # Permission configuration helps constrain OpenCode. The pilot is scoped
+        # to operator-approved sandbox worktrees; this is not an OS sandbox.
+        local_settings = {
+            "model": model, "small_model": model, "enabled_providers": [models.provider],
+            "permission": {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
+                           "list": "allow", "edit": "allow", "external_directory": "deny"},
+        }
+        env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
+        command = [str(models.settings["opencode_executable"]), "run", "--dir", str(path),
+                   "--model", model, "--format", "json", "--", task.objective]
+        if resumed:
+            command[-1] += "\nContinue from the existing worktree. Preserve partial changes and avoid repeating completed work."
+        with (folder / "stdout.log").open("a+b") as stdout, (folder / "stderr.log").open("a+b") as stderr:
+            offsets = (stdout.tell(), stderr.tell())
+            result = subprocess.run(command, cwd=path, env=env, stdout=stdout, stderr=stderr, timeout=self.timeout)
+            scanner = upstream.ProviderErrorScanner()
+            for name, stream, offset in zip(("stdout", "stderr"), (stdout, stderr), offsets):
+                stream.seek(offset)
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    failure = scanner.feed(name, chunk)
+                    if failure is not None:
+                        return result.returncode, failure
+            return result.returncode, scanner.finish()
+
+    def run_batch(self, tasks: Iterable[tuple[WorkerTask, OpenCodeModels]],
+                  *, max_workers: int) -> list[WorkerResult]:
+        if not 1 <= max_workers <= 16:
+            raise ValueError("Worker limit must be between 1 and 16")
+        entries = list(tasks)
+        identifiers = {task.project_id for task, _ in entries}
+        paths = {task.checkout.resolve() for task, _ in entries}
+        if len(identifiers) != len(entries) or len(paths) != len(entries):
+            raise ValueError("A batch must have at most one worker per project and checkout")
+        def execute_one(task: WorkerTask, models: OpenCodeModels) -> WorkerResult:
+            try:
+                return self.execute(task, models)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                return WorkerResult(task, "blocked", None, str(exc))
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(execute_one, task, models) for task, models in entries]
+            return [future.result() for future in futures]

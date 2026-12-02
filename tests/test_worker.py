@@ -1,0 +1,81 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+from autodev.model_failover import ProviderUnavailable
+from autodev.worker import WorkerRunner, WorkerTask
+
+
+WORKER = """import json, os, sys, time
+from pathlib import Path
+config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+model = sys.argv[sys.argv.index("--model") + 1]
+assert config["model"] == config["small_model"] == model
+assert config["permission"]["*"] == "deny"
+started = time.time()
+if "failover" in sys.argv[-1] and model == "fixture/first":
+    Path("partial.txt").write_text("saved fragment")
+    print(json.dumps({"type":"error","error":{"name":"InsufficientQuotaError","message":"out of credits"}}))
+    sys.exit(1)
+if "failover" in sys.argv[-1]:
+    assert Path("partial.txt").read_text() == "saved fragment"
+time.sleep(0.18)
+print(json.dumps({"start": started, "end": time.time(), "model": model}))
+"""
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.runner = WorkerRunner(self.root / "state")
+
+    def setup_task(self, key, objective="Test fixture"):
+        checkout = self.root / key
+        checkout.mkdir()
+        (checkout / "run").write_text(WORKER, encoding="utf-8")
+        for args in (("init", "-qb", "sandbox"), ("config", "user.name", "Fixture"),
+                     ("config", "user.email", "fixture@example.invalid"), ("add", "run"),
+                     ("commit", "-qm", "Fixture"), ("remote", "add", "origin", f"https://github.com/test/{key}.git")):
+            subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True)
+        task = WorkerTask(key, "TASK-1", checkout, f"test/{key}", "sandbox", objective)
+        models = Mock()
+        models.provider = "fixture"
+        models.settings = {"opencode_executable": sys.executable}
+        models.select.return_value = (SimpleNamespace(qualified_id="fixture/first"), "")
+        return task, models
+
+    def test_three_worker_processes_overlap_with_independent_logs(self):
+        batch = [self.setup_task(f"project-{number}") for number in range(3)]
+        results = self.runner.run_batch(batch, max_workers=3)
+        self.assertEqual([result.status for result in results], ["succeeded"] * 3)
+        intervals = [json.loads((self.root / "state" / task.project_id / "TASK-1" / "stdout.log").read_text())
+                     for task, _ in batch]
+        self.assertLess(max(entry["start"] for entry in intervals), min(entry["end"] for entry in intervals))
+        with self.assertRaisesRegex(ValueError, "already ran"):
+            self.runner.execute(*batch[0])
+
+    def test_model_switch_preserves_worktree_and_logs(self):
+        task, models = self.setup_task("switch", "Test failover")
+        models.select.side_effect = [(SimpleNamespace(qualified_id="fixture/first"), ""),
+                                      (SimpleNamespace(qualified_id="fixture/second"), "")]
+        result = self.runner.execute(task, models)
+        self.assertEqual((result.status, result.model), ("succeeded", "fixture/second"))
+        self.assertEqual(models.record_model_failure.call_args.args[1].kind, "quota")
+        self.assertEqual((task.checkout / "partial.txt").read_text(), "saved fragment")
+        self.assertEqual(len((self.root / "state/switch/TASK-1/stdout.log").read_text().splitlines()), 2)
+
+    def test_provider_wait_is_checkpointed_and_does_not_launch(self):
+        task, models = self.setup_task("waiting")
+        models.select.side_effect = ProviderUnavailable("account_quota_exhausted", retry_at=4_000_000_000)
+        self.assertEqual(self.runner.execute(task, models).retry_at, 4_000_000_000)
+        models.select.reset_mock()
+        self.assertEqual(self.runner.execute(task, models).status, "provider_wait")
+        models.select.assert_not_called()
+        self.assertFalse((self.root / "state/waiting/TASK-1/stdout.log").exists())

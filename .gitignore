@@ -3,3 +3,6 @@ __pycache__/
 *.sqlite3
 *.sqlite3-*
 *.desktop.lock
+
+/runtime/
+/pilot.local.json

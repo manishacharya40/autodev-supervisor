@@ -326,6 +326,29 @@ class ReviewRouter:
         if exists is not None:
             raise ValueError("Conversation is already bound or reserved")
 
+    def awaiting_receipts(self) -> list[Review]:
+        with closing(sqlite3.connect(self.database)) as db:
+            db.row_factory = sqlite3.Row
+            return [self._review(row) for row in db.execute("""
+                SELECT r.* FROM reviews r JOIN projects p USING(project_id)
+                WHERE r.state IN ('sending','submitted','uncertain') AND r.generation=p.generation
+                ORDER BY r.sequence
+            """)]
+
+    def status(self) -> list[dict]:
+        with closing(sqlite3.connect(self.database)) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute("""
+                SELECT p.project_id,p.name,p.repository,p.conversation_url,p.generation,p.paused,p.receipt_source,
+                       r.task_id,r.state,r.verdict
+                FROM projects p LEFT JOIN reviews r ON r.sequence=(
+                    SELECT sequence FROM reviews WHERE project_id=p.project_id
+                    ORDER BY (state != 'reviewed') DESC,
+                        CASE WHEN state != 'reviewed' THEN sequence ELSE -sequence END LIMIT 1
+                )
+                ORDER BY p.project_id
+            """)]
+
     def activity(self) -> list[dict[str, str]]:
         with closing(sqlite3.connect(self.database)) as db:
             db.row_factory = sqlite3.Row

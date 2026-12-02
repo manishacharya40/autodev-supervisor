@@ -67,10 +67,11 @@ flight after a desktop interaction completes. Test session loss, an uncertain
 send, and a handover with a stale response. Require three correctly routed live
 reviews before enabling dispatch.
 
-This build has no live ChatGPT transport, OpenCode worker launcher, desktop UI,
-installer, or resource scheduler. The GitHub reader has been tested with fixtures. Windows and real concurrent
-worker execution require separate acceptance. Run the first live test in a
-sandbox with accounts and conversation bindings authorized for that purpose.
+The build includes a candidate native Windows adapter, a constrained OpenCode
+launcher, and a terminal operator interface. The actual ChatGPT desktop and
+real OpenCode providers still need acceptance. A dashboard, installer,
+release updater, and autonomous publication and next-task assignment are
+outside this pilot build.
 
 ## GitHub evidence and receipts
 
@@ -98,3 +99,55 @@ verification is still a separate requirement.
 
 Tests use real local Git objects and simulated GitHub responses. They do not
 call a live GitHub service or send ChatGPT messages.
+
+
+## Windows pilot setup
+
+Use an isolated sandbox repository, GitHub receipt issue, and ChatGPT
+conversation. Do not point the pilot at a repository or checkout controlled
+by another supervisor. Install Python 3.11+, Git, GitHub CLI, and OpenCode
+using their normal setup. Sign in to GitHub and ChatGPT through their normal
+flows. Copy `pilot.example.json` to `pilot.local.json` and replace all example
+values. Use independent checkouts and conversations when adding projects.
+The GitHub receipt issue, author ID, and application ID must be the values
+observed in an authorized test on that configuration. A credential profile
+is a trusted local label for the account actually in use. Assigning a
+different label alone cannot create an independent OpenCode account or quota.
+
+Run these commands from the extracted AutoDev directory:
+
+```powershell
+.\AutoDev.cmd --config pilot.local.json init
+.\AutoDev.cmd --config pilot.local.json status
+.\AutoDev.cmd --config pilot.local.json inspect-chat sandbox-one
+```
+
+Switch to the installed ChatGPT app within five seconds of the inspect
+command. The probe returns `"submitted"` if it can read and verify the exact
+active conversation URL through Windows accessibility. Inspect does not fill
+or send a prompt. A `"blocked"` result means the application or the exact URL
+could not be verified. Display name matching cannot authorize a send.
+
+Queue an already-published task by its immutable evidence SHA. Watch starts
+the submission and receipt loop. Keep the native ChatGPT window in the
+foreground. The candidate adapter can select a different conversation only
+when the exact target URL is exposed by one visible native navigation link.
+It verifies the active document URL again before filling or sending. A
+verified pre-send block can be requeued explicitly.
+An uncertain send remains reserved and is only reconciled by its receipt.
+
+```powershell
+.\AutoDev.cmd --config pilot.local.json queue sandbox-one TASK-ID EVIDENCE-SHA
+.\AutoDev.cmd --config pilot.local.json watch
+```
+
+For a local worker-only exercise, create a JSON file containing an array of
+operator-approved jobs. Each job has `project_id`, `task_id`, and `objective`.
+Run `AutoDev.cmd --config pilot.local.json work jobs.json --max-workers 3`.
+The batch runs only distinct registered projects and clean Git worktrees,
+uses explicitly selected verified free models, and preserves checkpoints and
+logs across model switches. OpenCode tool permissions are restricted in the
+pilot. Use only disposable, trusted sandbox worktrees and configuration.
+The pilot does not commit or push worker changes. This is not an OS security
+sandbox. Use Ctrl+C to stop the review loop. Pausing a project prevents new
+review submissions and excludes it from newly prepared worker batches.

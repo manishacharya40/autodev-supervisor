@@ -1,0 +1,55 @@
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from autodev.desktop import WindowsDesktop
+from autodev.pilot import Pilot
+from autodev.routing import Delivery
+from autodev.sandbox import sandbox_conversation
+
+
+class PilotTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / "config.json"
+        self.project = {
+            "id": "example", "name": "Example", "repository": "sandbox/example",
+            "checkout": "example", "branch": "development", "evidence_root": "exchange",
+            "conversation_url": sandbox_conversation(1, "example"),
+            "receipts": {"repository": "sandbox/reviews", "issue": 1, "author_id": 2, "app_id": 3},
+        }
+
+    def pilot(self, state="state"):
+        self.config.write_text(json.dumps({"state": state, "projects": [self.project]}), encoding="utf-8")
+        return Pilot(self.config)
+
+    def test_restart_preserves_binding_and_rejects_changed_receipt_source(self):
+        self.pilot().register()
+        self.pilot().register()
+        self.project["receipts"]["issue"] = 4
+        with self.assertRaisesRegex(ValueError, "binding changed"):
+            self.pilot().register()
+
+    def test_state_inside_checkout_is_rejected_before_creation(self):
+        with self.assertRaisesRegex(ValueError, "state and checkouts"):
+            self.pilot("example/runtime")
+        self.assertFalse((self.root / "example").exists())
+
+    def test_windows_adapter_reports_timeout_as_uncertain(self):
+        desktop = WindowsDesktop(lambda _: "request")
+        with (patch("autodev.desktop.WINDOWS", True),
+              patch.dict("autodev.desktop.os.environ", {"SystemRoot": str(self.root)}),
+              patch("autodev.desktop.subprocess.run") as run):
+            run.side_effect = subprocess.TimeoutExpired("powershell", 30)
+            self.assertEqual(desktop.inspect(self.project["conversation_url"]), Delivery.UNCERTAIN)
+            run.side_effect = None
+            run.return_value.returncode = 4
+            self.assertEqual(desktop.inspect(self.project["conversation_url"]), Delivery.BLOCKED_BEFORE_SEND)
+            payload = json.loads(run.call_args.kwargs["env"]["AUTODEV_CHATGPT_REQUEST"])
+            self.assertEqual(payload["conversation_url"], self.project["conversation_url"])
+            self.assertTrue(payload["inspect"])

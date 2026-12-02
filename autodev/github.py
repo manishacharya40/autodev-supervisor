@@ -192,12 +192,43 @@ class IssueReceiptReader:
     def read(self, gh: GitHubReader, review: Review, comment_id: int) -> Receipt:
         if type(comment_id) is not int or comment_id <= 0 or review.receipt_source != self.source:
             raise ValueError("Receipt reader does not match the configured review")
+        comment = gh.get(f"repos/{self.repository.lower()}/issues/comments/{comment_id}")
+        if comment.get("id") != comment_id:
+            raise ValueError("Unexpected receipt comment ID")
+        return self._parse(review, comment)
+
+    def find(self, gh: GitHubReader, review: Review) -> Receipt | None:
+        if review.receipt_source != self.source:
+            raise ValueError("Receipt reader does not match the configured review")
+        # Read issue comments in bounded pages. Fetch known IDs directly with read().
+        endpoint = f"repos/{self.repository.lower()}/issues/{self.issue}/comments?per_page=100"
+        found = []
+        for page in range(1, 11):
+            comments = gh.get(f"{endpoint}&page={page}")
+            if type(comments) is not list:
+                raise ValueError("Unexpected GitHub issue comment listing")
+            for comment in comments:
+                if review.request_id not in (comment.get("body") or ""):
+                    continue
+                if self._matches_source(comment):
+                    found.append(self._parse(review, comment))
+            if len(comments) < 100:
+                break
+        else:
+            raise RuntimeError("Receipt lookup exceeds the pilot page limit")
+        if len(found) > 1:
+            raise ValueError("Multiple authenticated comments claim the same review")
+        return found[0] if found else None
+
+    def _matches_source(self, comment: dict) -> bool:
         repo = self.repository.lower()
-        comment = gh.get(f"repos/{repo}/issues/comments/{comment_id}")
-        if (comment.get("id") != comment_id
-                or comment.get("issue_url", "").lower() != f"https://api.github.com/repos/{repo}/issues/{self.issue}"
-                or (comment.get("user") or {}).get("id") != self.author_id
-                or (comment.get("performed_via_github_app") or {}).get("id") != self.app_id):
+        return (type(comment.get("id")) is int and comment["id"] > 0
+                and comment.get("issue_url", "").lower() == f"https://api.github.com/repos/{repo}/issues/{self.issue}"
+                and (comment.get("user") or {}).get("id") == self.author_id
+                and (comment.get("performed_via_github_app") or {}).get("id") == self.app_id)
+
+    def _parse(self, review: Review, comment: dict) -> Receipt:
+        if not self._matches_source(comment):
             raise ValueError("Unexpected receipt issue, author or GitHub app")
         body = comment["body"].strip()
         match = FENCE.search(body)
@@ -210,4 +241,4 @@ class IssueReceiptReader:
         verdict = payload["verdict"]
         if type(verdict) is not str or verdict not in {"pass", "reject", "withhold"}:
             raise ValueError("GitHub receipt has an unrecognized verdict")
-        return Receipt(review, self.source, str(comment_id), verdict)
+        return Receipt(review, self.source, str(comment["id"]), verdict)
