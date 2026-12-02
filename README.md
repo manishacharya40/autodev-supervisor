@@ -260,11 +260,14 @@ launcher tries each remaining eligible free model before waiting. An
 independently confirmed account-wide limit still pauses that profile. The
 sandbox retries up to three times after a sweep exhausts the ready models
 and keeps its checkpoint between launches.
-The Windows run of `AUTODEV-OPENCODE-004` detected the provider's free usage
-limit and completed all three scheduled retries. The provider refused every
-attempt and the launcher stopped with the task checkpoint retained. The
-printed retry time marks the earliest next probe and does not guarantee a
-provider quota reset. This run did not reach publication or review.
+The first Windows run of `AUTODEV-OPENCODE-004` exhausted its retries on
+one model. After the failover update, the Windows launcher tried three
+distinct free models. `opencode/seaglass-alpha-free` completed the task.
+AutoDev published and verified the evidence commit, sent the review, and
+verified GitHub receipt `7338238900`. ChatGPT withheld technical acceptance
+because the evidence recorded the successful exit and unchanged checkout
+while omitting the worker's actual answer.
+[Evidence commit](https://github.com/manishacharya40/autodev-sandbox/commit/7a7d8c1b0201f9692f144d1837e83b3f20e3cf67) · [Review receipt](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7338238900)
 
 In the Windows sandbox run, the operator confirmed the launcher sent the
 review. ChatGPT published GitHub comment `7336644726` for
