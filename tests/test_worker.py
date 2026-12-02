@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from autodev.model_failover import ProviderUnavailable
+from autodev.opencode_models import OpenCodeModels
 from autodev.routing import ReviewRouter
 from autodev.sandbox import sandbox_conversation
 from autodev.worker import WorkerRunner, WorkerTask
@@ -27,6 +28,11 @@ if "check-stdin-eof" in sys.argv[-1]:
 if "diagnostic-timeout" in sys.argv[-1]:
     assert os.environ["XDG_CONFIG_HOME"] == "sandbox-profile"
     print("service=session.prompt private-value-not-for-report", file=sys.stderr, flush=True)
+    time.sleep(10)
+if "free-usage-limit" in sys.argv[-1]:
+    line = 'timestamp=2026-12-02T06:53:08Z level=ERROR message="stream error" providerID=opencode '
+    line += 'error.error="AI_APICallError: Free usage limit reached. Free models work in OpenCode"'
+    print(line, file=sys.stderr, flush=True)
     time.sleep(10)
 if "wait-for-stop" in sys.argv[-1]:
     Path("started").write_text("working")
@@ -143,6 +149,30 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Last startup stage: session.prompt", result.reason)
         self.assertIn("Output bytes: 0.", result.reason)
         self.assertNotIn("private-value-not-for-report", result.reason)
+
+    def test_opencode_free_pool_limit_stops_early_and_holds_the_shared_profile(self):
+        task, _ = self.setup_task("quota", "free-usage-limit")
+        model = SimpleNamespace(qualified_id="opencode/fixture-free")
+        settings = {"opencode_executable": sys.executable}
+        models = OpenCodeModels(self.root / "health", "opencode", "fixture-profile", settings)
+        real_popen = subprocess.Popen
+
+        def spawn(command, *args, **kwargs):
+            if command[1:4] == ["--print-logs", "--log-level", "INFO"]:
+                command = [command[0], *command[4:]]
+            return real_popen(command, *args, **kwargs)
+
+        runner = WorkerRunner(self.root / "state", timeout=4)
+        with (patch.object(models, "select", return_value=(model, "")) as select,
+              patch("autodev.worker.subprocess.Popen", side_effect=spawn)):
+            result = runner.execute(task, models)
+        self.assertEqual(result.status, "provider_wait")
+        self.assertEqual(result.reason, "opencode_free_usage_limit")
+        select.assert_called_once()
+        other_project_pool = OpenCodeModels(self.root / "health", "opencode", "fixture-profile", settings)
+        with self.assertRaises(ProviderUnavailable) as queued:
+            other_project_pool.select()
+        self.assertEqual(queued.exception.retry_at, result.retry_at)
 
 
     def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):

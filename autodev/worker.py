@@ -18,6 +18,14 @@ from .opencode_models import OpenCodeModels
 from .routing import ProjectMode, REPOSITORY, TASK, desktop_lock
 
 
+FREE_LIMIT_MESSAGE = "OpenCode reported that its free usage limit was reached"
+FREE_LIMIT_RECORD = re.compile(
+    rb'(?m)^timestamp=[^\r\n]*\blevel=ERROR\b[^\r\n]*\bmessage="stream error"'
+    rb'[^\r\n]*\bproviderID=opencode\b[^\r\n]*\berror\.error="AI_(?:APICall|Retry)Error:'
+    rb'[^\r\n]*\bFree usage limit reached\.'
+)
+
+
 @dataclass(frozen=True)
 class WorkerTask:
     project_id: str
@@ -203,6 +211,10 @@ class WorkerRunner:
             if failure is None:
                 return save("succeeded" if not exit_code else "failed", model_id,
                             None if not exit_code else f"OpenCode exit code {exit_code}")
+            if failure.kind == "opencode_free_usage_limit":
+                retry_at = time.time() + 300
+                models.record_confirmed_account_quota(FREE_LIMIT_MESSAGE, retry_at)
+                return save("provider_wait", model_id, "opencode_free_usage_limit", retry_at)
             models.record_model_failure(model, failure)
             switches.append({"model": model_id, "reason": failure.kind, "at": upstream.utc_now()})
             save("switching_models", model_id, failure.kind)
@@ -222,16 +234,45 @@ class WorkerRunner:
         env = {**base_env, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
         command = [str(models.settings["opencode_executable"]), "run", "--dir", str(path),
                    "--model", model, "--format", "json", "--", task.objective]
-        if models.settings.get("opencode_diagnostics") is True:
+        if models.provider == "opencode" or models.settings.get("opencode_diagnostics") is True:
             command[1:1] = ["--print-logs", "--log-level", "INFO"]
         if resumed:
             command[-1] += "\nContinue from the existing worktree. Preserve partial changes and avoid repeating completed work."
-        with (folder / "stdout.log").open("a+b") as stdout, (folder / "stderr.log").open("a+b") as stderr:
+        stderr_path = folder / "stderr.log"
+        with ((folder / "stdout.log").open("a+b") as stdout, stderr_path.open("a+b") as stderr,
+              stderr_path.open("rb") as diagnostic):
             offsets = (stdout.tell(), stderr.tell())
+            diagnostic.seek(offsets[1])
+            diagnostic_tail = b""
+
+            def check_free_usage_limit():
+                nonlocal diagnostic_tail
+                if models.provider != "opencode":
+                    return None
+                for _ in range(8):
+                    chunk = diagnostic.read(32768)
+                    if not chunk:
+                        break
+                    combined = diagnostic_tail + chunk
+                    if FREE_LIMIT_RECORD.search(combined):
+                        return upstream.ModelFailure("opencode_free_usage_limit", FREE_LIMIT_MESSAGE,
+                                                     None, "stderr", "")
+                    diagnostic_tail = combined[-8192:]
+                return None
+
             deadline = time.monotonic() + self.timeout
             # Some OpenCode versions read non-TTY stdin to EOF even with a task argument.
             with subprocess.Popen(command, cwd=path, env=env, stdin=subprocess.DEVNULL,
                                   stdout=stdout, stderr=stderr) as process:
+                def stop_process():
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+
                 try:
                     on_start()
                     next_heartbeat = time.monotonic() + 5
@@ -239,6 +280,10 @@ class WorkerRunner:
                         if (self.mode(task.project_id) == ProjectMode.STOPPED
                                 or self.stop_generation(task.project_id) != generation):
                             raise OperatorStopped
+                        failure = check_free_usage_limit()
+                        if failure is not None:
+                            stop_process()
+                            return process.returncode, failure
                         now = time.monotonic()
                         remaining = deadline - now
                         if remaining <= 0:
@@ -251,13 +296,7 @@ class WorkerRunner:
                         except subprocess.TimeoutExpired:
                             continue
                 except BaseException as exc:
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+                    stop_process()
                     if isinstance(exc, subprocess.TimeoutExpired):
                         sizes = [max(0, os.fstat(stream.fileno()).st_size - offset)
                                  for stream, offset in zip((stdout, stderr), offsets)]
@@ -271,6 +310,9 @@ class WorkerRunner:
                         ) from None
                     raise
                 exit_code = process.returncode
+            failure = check_free_usage_limit()
+            if failure is not None:
+                return exit_code, failure
             scanner = upstream.ProviderErrorScanner()
             for name, stream, offset in zip(("stdout", "stderr"), (stdout, stderr), offsets):
                 stream.seek(offset)

@@ -14,7 +14,7 @@ from .github import Evidence, GitHubReader, IssueReceiptReader, _repository
 from .opencode_models import OpenCodeModels
 from .publication import publish_readonly
 from .routing import ReviewRouter, desktop_lock
-from .worker import WorkerRunner, WorkerTask
+from .worker import FREE_LIMIT_MESSAGE, WorkerRunner, WorkerTask
 
 
 def preflight_reader(github: GitHubReader, fixture: dict) -> IssueReceiptReader:
@@ -124,7 +124,10 @@ def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
     print("Checking OpenCode for a verified free model.", flush=True)
     result = runner.execute(task, models, publish=publish)
     if result.status != "review_queued" or review is None:
-        detail = result.reason or result.status
+        if result.reason == "opencode_free_usage_limit":
+            detail = FREE_LIMIT_MESSAGE
+        else:
+            detail = result.reason or result.status
         if result.retry_at:
             detail += f". Retry time: {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(result.retry_at))}"
         raise RuntimeError(f"OpenCode did not complete the sandbox task. {detail}")
