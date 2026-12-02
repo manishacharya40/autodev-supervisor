@@ -100,7 +100,8 @@ def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
     models = OpenCodeModels(root / "model-health", "opencode", "sandbox-local", settings)
     task = WorkerTask(project, fixture["task"], checkout, fixture["repository"], fixture["branch"], fixture["objective"])
     runner = WorkerRunner(root / "workers", timeout=300, mode=router.project_mode,
-                          stop_generation=router.stop_generation)
+                          stop_generation=router.stop_generation,
+                          on_worker_start=lambda _, model: print(f"OpenCode started with {model}.", flush=True))
     review = None
 
     def publish(completed, folder):

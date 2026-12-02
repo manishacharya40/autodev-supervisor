@@ -75,7 +75,8 @@ class OperatorStopped(Exception):
 class WorkerRunner:
     def __init__(self, state_dir: Path, *, timeout: int = 1800, model_attempts: int = 3,
                  mode: Callable[[str], ProjectMode] = lambda _project: ProjectMode.RUNNING,
-                 stop_generation: Callable[[str], int] = lambda _project: 0) -> None:
+                 stop_generation: Callable[[str], int] = lambda _project: 0,
+                 on_worker_start: Callable[[WorkerTask, str], None] | None = None) -> None:
         if not 1 <= timeout <= 86400 or not 1 <= model_attempts <= 10:
             raise ValueError("Worker timeout or model attempts is out of range")
         self.state_dir = state_dir.resolve()
@@ -83,6 +84,7 @@ class WorkerRunner:
         self.model_attempts = model_attempts
         self.mode = mode
         self.stop_generation = stop_generation
+        self.on_worker_start = on_worker_start
 
     def execute(self, task: WorkerTask, models: OpenCodeModels, *,
                 publish: Callable[[WorkerTask, Path], None] | None = None) -> WorkerResult:
@@ -165,9 +167,12 @@ class WorkerRunner:
             def mark_running():
                 nonlocal started_at, run_started
                 started_at = started_at or upstream.utc_now()
+                first_heartbeat = run_started is None
                 if run_started is None:
                     run_started = time.monotonic()
                 save("running", model_id)
+                if first_heartbeat and self.on_worker_start:
+                    self.on_worker_start(task, model_id)
 
             def finish_runtime():
                 nonlocal elapsed
@@ -213,7 +218,9 @@ class WorkerRunner:
         with (folder / "stdout.log").open("a+b") as stdout, (folder / "stderr.log").open("a+b") as stderr:
             offsets = (stdout.tell(), stderr.tell())
             deadline = time.monotonic() + self.timeout
-            with subprocess.Popen(command, cwd=path, env=env, stdout=stdout, stderr=stderr) as process:
+            # Some OpenCode versions read non-TTY stdin to EOF even with a task argument.
+            with subprocess.Popen(command, cwd=path, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=stdout, stderr=stderr) as process:
                 try:
                     on_start()
                     next_heartbeat = time.monotonic() + 5

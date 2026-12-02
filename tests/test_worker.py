@@ -7,7 +7,7 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from autodev.model_failover import ProviderUnavailable
 from autodev.routing import ReviewRouter
@@ -22,6 +22,8 @@ model = sys.argv[sys.argv.index("--model") + 1]
 assert config["model"] == config["small_model"] == model
 assert config["permission"]["*"] == "deny"
 started = time.time()
+if "check-stdin-eof" in sys.argv[-1]:
+    assert sys.stdin.read() == ""
 if "wait-for-stop" in sys.argv[-1]:
     Path("started").write_text("working")
     time.sleep(10)
@@ -90,6 +92,27 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.runner.execute(task, models).status, "provider_wait")
         models.select.assert_not_called()
         self.assertFalse((self.root / "state/waiting/TASK-1/stdout.log").exists())
+
+    def test_worker_gets_eof_even_when_the_parent_input_pipe_is_open(self):
+        task, models = self.setup_task("noninteractive", "check-stdin-eof")
+        real_popen = subprocess.Popen
+        started = Mock()
+        runner = WorkerRunner(self.root / "state", timeout=4, on_worker_start=started)
+        with real_popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        stdin=subprocess.PIPE) as open_pipe:
+            def spawn(*args, **kwargs):
+                if args[0][1] == "run":
+                    kwargs.setdefault("stdin", open_pipe.stdin)
+                    self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                return real_popen(*args, **kwargs)
+
+            try:
+                with patch("autodev.worker.subprocess.Popen", side_effect=spawn):
+                    result = runner.execute(task, models)
+            finally:
+                open_pipe.stdin.close()
+        self.assertEqual(result.status, "succeeded")
+        started.assert_called_once_with(task, "fixture/first")
 
     def test_publication_failure_can_resume_without_running_opencode_twice(self):
         task, models = self.setup_task("publish")
