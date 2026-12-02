@@ -15,6 +15,7 @@ from autodev.model_failover import DiscoveryResult, ModelInfo, ProviderUnavailab
 from autodev.github import TransientGitHubError
 from autodev.opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from autodev.pilot import Pilot
+from autodev.process_identity import process_identity
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
 from autodev.standing import StandingPlan
@@ -502,12 +503,52 @@ class WorkerTests(unittest.TestCase):
         path.write_text(json.dumps(checkpoint), encoding="utf-8")
         models.settings["opencode_readonly"] = True
         models.select.side_effect = None
+        models.select.reset_mock()
         with patch("autodev.worker.process_identity", return_value=("live", "original")):
+            waiting = self.runner.execute(task, models)
+            self.assertEqual(waiting.status, "worker_recovery_wait")
+            self.assertGreater(waiting.retry_at, time.time())
+            self.assertEqual(json.loads(path.read_text()), checkpoint)
+            models.select.assert_not_called()
+            with patch("autodev.worker.time.time", return_value=time.time() + self.runner.timeout + 5):
+                blocked = self.runner.execute(task, models)
+            self.assertEqual((blocked.status, blocked.reason), ("blocked", "prior_worker_exit_unconfirmed"))
+            models.select.assert_not_called()
+        with patch("autodev.worker.process_identity", return_value=("live", None)):
             with self.assertRaisesRegex(ValueError, "crash reconciliation"):
                 self.runner.execute(task, models)
         with patch("autodev.worker.process_identity", return_value=("gone", None)):
             self.assertEqual(self.runner.execute(task, models).status, "succeeded")
         self.assertEqual(json.loads(path.read_text())["crash_recoveries"], 1)
+
+    @unittest.skipUnless(sys.platform in {"linux", "win32"}, "Requires OS process identity support")
+    def test_restarted_runner_waits_for_a_real_process_before_selecting_a_model(self):
+        task, models = self.setup_task("live-recovery")
+        models.select.side_effect = ProviderUnavailable("setup", retry_at=time.time() + 60)
+        self.runner.execute(task, models)
+        path = self.root / "state/live-recovery/TASK-1/checkpoint.json"
+        checkpoint = json.loads(path.read_text())
+        models.settings["opencode_readonly"] = True
+        models.select.side_effect = None
+        models.select.reset_mock()
+        restarted = WorkerRunner(self.root / "state")
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as process:
+            try:
+                state, fingerprint = process_identity(process.pid)
+                self.assertEqual(state, "live")
+                self.assertIsNotNone(fingerprint)
+                checkpoint.update(status="running", retry_at=None, stop_generation=0,
+                                  worker_deadline_at=time.time() + 30,
+                                  worker_process={"pid": process.pid, "identity": fingerprint})
+                path.write_text(json.dumps(checkpoint), encoding="utf-8")
+                self.assertEqual(restarted.execute(task, models).status, "worker_recovery_wait")
+                self.assertIsNone(process.poll())
+                models.select.assert_not_called()
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+        self.assertEqual(restarted.execute(task, models).status, "succeeded")
+        models.select.assert_called_once()
 
 
     def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):

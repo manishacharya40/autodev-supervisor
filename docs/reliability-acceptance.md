@@ -64,7 +64,7 @@ This crosswalk describes the current implementation, without inventing states fo
 
 ## Installed Windows acceptance register
 
-Use a separate Windows installation and disposable repositories, code folders, credentials and ChatGPT conversations. Verify process path, PID, release and source commit before collecting results. Rows without live evidence are **NOT TESTED**. The last column gives the evidence observed or still required.
+Use an isolated Windows data directory and disposable repositories, code folders, credentials and ChatGPT conversations. Verify process path, PID, release and source commit before collecting results. Rows without live evidence are **NOT TESTED**. The last column gives the evidence observed or still required.
 
 | ID | Status | Required capture |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ Use a separate Windows installation and disposable repositories, code folders, c
 | AT-11 | NOT TESTED | Interrupt after Send; reconcile the same receipt ID before deciding on any retry. |
 | AT-12 | NOT TESTED | Select wrong conversation; record no leak and correct targeting when restored. |
 | AT-13 | NOT TESTED | Replay a task ID, including across service restart; collect exactly one execution record. |
-| AT-14 | NOT TESTED | Crash the supervisor; verify restoration of owner, checkpoint and receipt state. |
+| AT-14 | PARTIAL | Installed RC7 restored a paused pending review after a controller restart. Request `65dca924ccea4123a192d15c0079c4fa` reached `reviewed` with receipt `7360224178` and one recorded send attempt. Still verify restart during an active OpenCode run on Windows. Capture the original PID and creation identity, the waiting state, the original exit, and any later launch and receipt. |
 | AT-15 | NOT TESTED | Reboot Windows; verify startup, ownership, project mode and unresolved task state. |
 | AT-16 | NOT TESTED | Force an unexpected outcome with no static transition; show scope-bounded authenticated correction and approval. |
 | AT-17 | PARTIAL | ChatGPT received the missing-evidence diagnosis without a commit and returned a bound rejection. Verify the same behavior for a controlled nonzero worker exit. |

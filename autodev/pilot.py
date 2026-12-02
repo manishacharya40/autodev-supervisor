@@ -332,7 +332,7 @@ class Pilot:
                         result.reason != "operator_stop_needs_reconciliation"):
                     review_ready.set()
                     continue
-                if result.status in {"provider_wait", "publication_wait"} and result.retry_at is not None:
+                if result.status in {"provider_wait", "publication_wait", "worker_recovery_wait"} and result.retry_at is not None:
                     stop.wait(max(0, result.retry_at - time.time()))
                     continue
                 if result.reason in {"project_not_running", "project_scheduling_paused"}:

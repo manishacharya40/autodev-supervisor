@@ -364,9 +364,22 @@ class WorkerRunner:
             if old.get("status") not in {"provider_wait", "switching_models"}:
                 owned = old.get("worker_process") or {}
                 state, fingerprint = process_identity(owned.get("pid"))
-                exited = (old.get("status") == "running" and owned.get("identity")
-                        and old.get("stop_generation") == self.stop_generation(task.project_id)
-                        and (state == "gone" or (state == "live" and fingerprint != owned["identity"])))
+                recorded_identity = owned.get("identity")
+                same_generation = (old.get("status") == "running" and recorded_identity
+                                   and old.get("stop_generation") == self.stop_generation(task.project_id))
+                if same_generation and state == "live" and fingerprint == recorded_identity:
+                    deadline = old.get("worker_deadline_at")
+                    if deadline is None:
+                        last_heartbeat = upstream.moment(old.get("updated_at"))
+                        if last_heartbeat is not None:
+                            deadline = last_heartbeat + self.timeout
+                    now = time.time()
+                    if type(deadline) not in (int, float) or not now < deadline:
+                        return WorkerResult(task, "blocked", old["model"], "prior_worker_exit_unconfirmed")
+                    return WorkerResult(task, "worker_recovery_wait", old["model"],
+                                        "prior_worker_still_running", min(now + 3, deadline))
+                exited = (same_generation and (state == "gone" or
+                          (state == "live" and fingerprint and fingerprint != recorded_identity)))
                 clean_retry = (exited and models.settings.get("opencode_readonly") is True and recoveries < 2
                                and not _git(path, "status", "--porcelain"))
                 if not clean_retry:
@@ -397,6 +410,7 @@ class WorkerRunner:
         switches = list(old.get("model_failures", [])) if old else []
         tried = set(old.get("sweep_tried", [])) if old and old["status"] == "switching_models" else set()
         owned = None
+        worker_deadline_at = None
         generation = None
         report_recovery = None
 
@@ -418,6 +432,7 @@ class WorkerRunner:
                 record["worker_answer_sha256"] = hashlib.sha256(answer.read_bytes()).hexdigest()
             if state == "running" and owned:
                 record["worker_process"] = owned
+                record["worker_deadline_at"] = worker_deadline_at
             if generation is not None:
                 record["stop_generation"] = generation
             if task.repair_paths and state in {"failed", "evidence_missing"} and reason != "worker_launch_failed":
@@ -462,11 +477,12 @@ class WorkerRunner:
             run_started = None
 
             def mark_running(pid):
-                nonlocal started_at, run_started, owned
+                nonlocal started_at, run_started, owned, worker_deadline_at
                 started_at = started_at or upstream.utc_now()
                 first_heartbeat = run_started is None
                 if run_started is None:
                     run_started = time.monotonic()
+                    worker_deadline_at = time.time() + self.timeout
                     _, fingerprint = process_identity(pid)
                     owned = {"pid": pid, "identity": fingerprint}
                 save("running", model_id)

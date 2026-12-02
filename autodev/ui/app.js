@@ -31,6 +31,7 @@ const dispatchActions = {
   review_pending: "The relay is waiting for a verified supervisor receipt.",
   provider_wait: "The scheduler will check available free models again.",
   publication_wait: "The scheduler will retry publication from the saved checkpoint.",
+  worker_recovery_wait: "AutoDev is waiting for the original OpenCode worker to exit before reconciling this task.",
   database_retry: "The scheduler will retry the database operation.",
   scheduler_retry: "AutoDev will restart this project’s scheduler and reconcile its task checkpoint.",
   supervisor_handover: "Waiting for the incoming supervisor to verify the handover.",
