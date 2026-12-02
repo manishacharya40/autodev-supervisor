@@ -67,6 +67,10 @@ class PilotTests(unittest.TestCase):
                 (10, "foreground window changed"),
                 (11, "still responding"),
                 (12, "invokable Send button"),
+                (13, "one visible native ChatGPT window"),
+                (14, "native conversation could not be verified"),
+                (15, "stable composer identity"),
+                (16, "test prompt is empty"),
             ):
                 with self.subTest(code=code), self.assertLogs("autodev.desktop", "WARNING") as logs:
                     run.return_value = subprocess.CompletedProcess([], code, stdout=b"private text")
@@ -74,6 +78,19 @@ class PilotTests(unittest.TestCase):
                     self.assertEqual(outcome, Delivery.BLOCKED_BEFORE_SEND)
                     self.assertIn(reason, logs.output[0])
                     self.assertNotIn("private text", logs.output[0])
+
+    def test_windows_adapter_reports_verified_failure_stage_without_raw_errors(self):
+        desktop = WindowsDesktop(lambda _: "")
+        with (patch("autodev.desktop.WINDOWS", True),
+              patch.dict("autodev.desktop.os.environ", {"SystemRoot": str(self.root)}),
+              patch("autodev.desktop.subprocess.run") as run,
+              self.assertLogs("autodev.desktop", "WARNING") as logs):
+            run.return_value = subprocess.CompletedProcess(
+                [], 4, stdout=b"AUTODEV_STAGE:route\r\n", stderr=b"private text"
+            )
+            self.assertEqual(desktop.test_send(self.project["conversation_url"]), Delivery.BLOCKED_BEFORE_SEND)
+            self.assertIn("verifying the chat URL", logs.output[0])
+            self.assertNotIn("private text", logs.output[0])
 
     def test_windows_chat_smoke_send_uses_fixed_prompt_without_review_context(self):
         desktop = WindowsDesktop(lambda _: self.fail("Smoke send must not request a review prompt"))

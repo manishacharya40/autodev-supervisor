@@ -19,6 +19,18 @@ DESKTOP_BLOCKERS = {
     10: "The foreground window changed or the desktop is locked.",
     11: "The verified conversation is still responding.",
     12: "A matching draft and one invokable Send button could not be verified.",
+    13: "Windows did not expose exactly one visible native ChatGPT window.",
+    14: "The requested native conversation could not be verified or changed during the check.",
+    15: "Windows did not expose a stable composer identity.",
+    16: "The test prompt is empty.",
+}
+DESKTOP_STAGES = {
+    b"AUTODEV_STAGE:startup": "starting Windows accessibility",
+    b"AUTODEV_STAGE:window": "locating the ChatGPT window",
+    b"AUTODEV_STAGE:route": "verifying the chat URL",
+    b"AUTODEV_STAGE:composer": "checking the composer",
+    b"AUTODEV_STAGE:fill": "writing to the composer",
+    b"AUTODEV_STAGE:send-check": "verifying the draft and Send button",
 }
 
 
@@ -51,6 +63,7 @@ class WindowsDesktop:
                 env=env, capture_output=True, timeout=30,
             )
         except FileNotFoundError:
+            logging.getLogger(__name__).warning("PowerShell could not be started.")
             return Delivery.BLOCKED_BEFORE_SEND
         except subprocess.TimeoutExpired:
             return Delivery.UNCERTAIN
@@ -62,6 +75,9 @@ class WindowsDesktop:
             )
             return Delivery.BLOCKED_BEFORE_SEND
         if result.returncode == 4:
+            stage = DESKTOP_STAGES.get(result.stdout.strip()) if isinstance(result.stdout, bytes) else None
+            if stage:
+                logging.getLogger(__name__).warning("Windows accessibility failed while %s.", stage)
             return Delivery.BLOCKED_BEFORE_SEND
         return Delivery.UNCERTAIN
 

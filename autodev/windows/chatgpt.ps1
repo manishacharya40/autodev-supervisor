@@ -1,6 +1,7 @@
 # Candidate native ChatGPT adapter. The exact route must be exposed by the UIA document.
 $ErrorActionPreference = 'Stop'
 $invoking = $false
+$stage = 'startup'
 
 try {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -12,6 +13,7 @@ public static class AutoDevWindow {
 }
 '@
     $request = $env:AUTODEV_CHATGPT_REQUEST | ConvertFrom-Json
+    $stage = 'window'
     $session = (Get-Process -Id $PID).SessionId
     $ids = @(Get-Process -Name 'ChatGPT', 'ChatGPTClassic', 'ChatGPT Classic' -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $session } | ForEach-Object { $_.Id })
@@ -25,7 +27,7 @@ public static class AutoDevWindow {
     }
 
     $window = Get-ChatWindow
-    if (-not $window -or $window.Current.NativeWindowHandle -eq 0) { exit 4 }
+    if (-not $window -or $window.Current.NativeWindowHandle -eq 0) { exit 13 }
     $handle = [IntPtr]$window.Current.NativeWindowHandle
 
     $descendants = [System.Windows.Automation.TreeScope]::Descendants
@@ -80,8 +82,9 @@ public static class AutoDevWindow {
         return "$project/c/$($chat.ToString('D'))"
     }
 
+    $stage = 'route'
     $expectedRoute = Get-ChatRoute $request.conversation_url
-    if (-not $expectedRoute) { exit 4 }
+    if (-not $expectedRoute) { exit 14 }
 
     function Get-VerifiedDocument {
         $visibleWindow = Get-ChatWindow
@@ -111,7 +114,7 @@ public static class AutoDevWindow {
     try {
         $document = Get-VerifiedDocument
     } catch {
-        if ([AutoDevWindow]::GetForegroundWindow() -ne $handle) { exit 4 }
+        if ([AutoDevWindow]::GetForegroundWindow() -ne $handle) { exit 14 }
         $linkCondition = [System.Windows.Automation.PropertyCondition]::new(
             $typeProperty, [System.Windows.Automation.ControlType]::Hyperlink)
         $targets = @(
@@ -121,27 +124,27 @@ public static class AutoDevWindow {
                 if ($value -and (Get-ChatRoute $value.Current.Value) -ceq $expectedRoute) { $link }
             }
         )
-        if ($targets.Count -ne 1) { exit 4 }
+        if ($targets.Count -ne 1) { exit 14 }
         $navigate = Get-Pattern $targets[0] $invokePattern
-        if (-not $navigate -or [AutoDevWindow]::GetForegroundWindow() -ne $handle) { exit 4 }
+        if (-not $navigate -or [AutoDevWindow]::GetForegroundWindow() -ne $handle) { exit 14 }
         $navigate.Invoke()
         $document = $null
         for ($attempt = 0; $attempt -lt 30; $attempt++) {
-            if ([AutoDevWindow]::GetForegroundWindow() -ne $handle) { exit 4 }
+            if ([AutoDevWindow]::GetForegroundWindow() -ne $handle) { exit 14 }
             try { $document = Get-VerifiedDocument; break } catch { Start-Sleep -Milliseconds 100 }
         }
-        if (-not $document) { exit 4 }
+        if (-not $document) { exit 14 }
     }
 
     $documentId = $document.GetRuntimeId() -join ':'
-    if (-not $documentId) { exit 4 }
+    if (-not $documentId) { exit 14 }
     $initialForeground = [AutoDevWindow]::GetForegroundWindow()
     function Assert-Target {
         $foreground = [AutoDevWindow]::GetForegroundWindow()
         if ($foreground -eq [IntPtr]::Zero -or ($foreground -ne $initialForeground -and $foreground -ne $handle)) {
             exit 10
         }
-        if (((Get-VerifiedDocument).GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
+        if (((Get-VerifiedDocument).GetRuntimeId() -join ':') -cne $documentId) { exit 14 }
     }
 
     $buttonTypes = @('ControlType.Button')
@@ -154,12 +157,13 @@ public static class AutoDevWindow {
         Assert-Target
     }
 
+    $stage = 'composer'
     $editor = Get-Composer
     $editorId = $editor.GetRuntimeId() -join ':'
-    if (-not $editorId) { exit 4 }
+    if (-not $editorId) { exit 15 }
     function Get-VerifiedComposerValue {
         $currentEditor = Get-Composer
-        if (($currentEditor.GetRuntimeId() -join ':') -cne $editorId) { exit 4 }
+        if (($currentEditor.GetRuntimeId() -join ':') -cne $editorId) { exit 15 }
         $value = Get-Pattern $currentEditor $valuePattern
         if (-not $value -or $value.Current.IsReadOnly) { exit 8 }
         return $value
@@ -171,10 +175,11 @@ public static class AutoDevWindow {
 
     $prompt = [string]$request.prompt
     $expectedPrompt = Normalize-Prompt $prompt
-    if (-not $expectedPrompt) { exit 4 }
+    if (-not $expectedPrompt) { exit 16 }
     Assert-Target
     $composer = Get-VerifiedComposerValue
     if (-not [string]::IsNullOrWhiteSpace($composer.Current.Value)) { exit 9 }
+    $stage = 'fill'
     $composer.SetValue($prompt)
 
     function Get-SendButtons {
@@ -182,6 +187,7 @@ public static class AutoDevWindow {
             Where-Object { $_.Current.IsEnabled }
     }
 
+    $stage = 'send-check'
     $sendId = $null
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         Assert-Target
@@ -206,5 +212,6 @@ public static class AutoDevWindow {
     exit 0
 } catch {
     if ($invoking) { exit 5 }
+    Write-Output "AUTODEV_STAGE:$stage"
     exit 4
 }
