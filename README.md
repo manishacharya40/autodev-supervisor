@@ -122,8 +122,8 @@ Run these commands from the extracted AutoDev directory:
 .\AutoDev.cmd --config pilot.local.json inspect-chat sandbox-one
 ```
 
-Switch to the installed ChatGPT app within five seconds of the inspect
-command. The probe returns `"submitted"` if it can read and verify the exact
+Keep the installed ChatGPT app visible with the sandbox conversation selected
+while running the inspect command. PowerShell may remain in the foreground. The probe returns `"submitted"` if it can read and verify the exact
 active conversation URL through Windows accessibility. Inspect does not fill
 or send a prompt. A `"blocked"` result means the application or the exact URL
 could not be verified. Display name matching cannot authorize a send.
@@ -203,8 +203,16 @@ sources before showing those fields.
 
 From an extracted pilot package, `Inspect-Chat.cmd "<private-conversation-url>"`
 checks whether the signed-in native app exposes that exact conversation URL.
-Switch to the conversation within five seconds. The check reads no project
-config, writes no project state, and sends no message. Use a sandbox chat.
+Keep one installed ChatGPT window visible, with the sandbox chat selected.
+The check reads no project config, writes no project state, and sends no message.
 The native route comparison accepts URL query strings, fragments, and a
 trailing slash as presentation details. It requires the configured private
 conversation UUID and exact project path.
+
+
+A read-only inline Windows check matched one visible native conversation
+to its private browser URL after normalizing the address. This is evidence
+for one exact conversation on the code laptop. The packaged probe now uses
+the same visible-window approach. The packaged helper and live send path
+still require Windows acceptance. Sending still requires the exact active
+conversation in the foreground.

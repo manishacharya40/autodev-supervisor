@@ -16,14 +16,19 @@ public static class AutoDevWindow {
     $ids = @(Get-Process -Name 'ChatGPT', 'ChatGPTClassic', 'ChatGPT Classic' -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $session } | ForEach-Object { $_.Id })
     $window = $null
-    $attempts = if ($request.inspect) { 50 } else { 1 }
-    for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
+    if ($request.inspect) {
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        $windows = @($root.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.ProcessId -in $ids -and -not $_.Current.IsOffscreen })
+        if ($windows.Count -eq 1) { $window = $windows[0] }
+    } else {
         $handle = [AutoDevWindow]::GetForegroundWindow()
         if ($handle -ne [IntPtr]::Zero) {
             $active = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
-            if ($active.Current.ProcessId -in $ids) { $window = $active; break }
+            if ($active.Current.ProcessId -in $ids) { $window = $active }
         }
-        Start-Sleep -Milliseconds 100
     }
     if (-not $window) { exit 4 }
 
@@ -53,7 +58,7 @@ public static class AutoDevWindow {
     if (-not $expectedRoute) { exit 4 }
 
     function Get-VerifiedDocument {
-        if ([AutoDevWindow]::GetForegroundWindow() -ne $handle) {
+        if (-not $request.inspect -and [AutoDevWindow]::GetForegroundWindow() -ne $handle) {
             throw 'ChatGPT foreground window changed.'
         }
         $candidates = @(
