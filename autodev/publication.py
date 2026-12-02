@@ -4,14 +4,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote
 
 from .github import MAX_FILE, TRANSIENT_NETWORK, Evidence, GitHubReader, TransientGitHubError, _repository, _safe_path
 from .model_failover import atomic_write_json, utc_now
 from .routing import COMMIT, TASK, Review, ReviewRouter
-from .worker import MAX_ANSWER_BYTES, WORKER_ANSWER, WorkerTask, _git, _origin_repository
+from .worker import IncompleteTaskEvidence, MAX_ANSWER_BYTES, WORKER_ANSWER, WorkerTask, _git, _origin_repository
 
 
 def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
@@ -29,6 +31,8 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
     baseline = source["identity"]["baseline"]
     expected = {"project": task.project_id, "task": task.task_id, "checkout": str(task.checkout.resolve()),
                 "baseline": baseline, "repository": repo, "branch": task.branch, "objective": task.objective}
+    if task.acceptance_criteria:
+        expected["acceptance_criteria"] = list(task.acceptance_criteria)
     if source["status"] != "succeeded" or source["identity"] != expected or not COMMIT.fullmatch(baseline):
         raise ValueError("Read-only publication requires the matching successful worker checkpoint")
     if approved_paths:
@@ -45,11 +49,11 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
     if include_answer:
         answer_digest = source.get("worker_answer_sha256")
         if not isinstance(answer_digest, str):
-            raise ValueError("No final OpenCode answer was captured for this completion")
+            raise IncompleteTaskEvidence("No final OpenCode answer was captured for this completion")
         with (folder / WORKER_ANSWER).open("rb") as stream:
             answer = stream.read(2 * MAX_ANSWER_BYTES + 1)
         if not answer or len(answer) > 2 * MAX_ANSWER_BYTES or hashlib.sha256(answer).hexdigest() != answer_digest:
-            raise ValueError("The saved OpenCode answer does not match the completed worker checkpoint")
+            raise IncompleteTaskEvidence("The saved OpenCode answer does not match the completed worker checkpoint")
 
     reference = f"refs/heads/{task.branch}"
     remote = f"https://github.com/{repo}.git"
@@ -81,10 +85,18 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
         _check_base(task.checkout, baseline, parent, root)
         if _git(task.checkout, "--literal-pathspecs", "ls-tree", parent, "--", bundle):
             raise ValueError("The evidence path already exists")
-        _worktree_changes(task.checkout, approved_paths)
+        changes = _worktree_changes(task.checkout, approved_paths)
+        if approved_paths and (not changes or not checks):
+            raise IncompleteTaskEvidence("A code publication needs an actual diff and at least one approved check")
+        if changes:
+            _normalize_json_whitespace(task.checkout, changes)
+            changes = _worktree_changes(task.checkout, approved_paths)
+            if not changes:
+                raise IncompleteTaskEvidence("No source changes remain after formatting validation")
+            _stage_code(task.checkout, parent, changes, task.task_id, tree_only=True)
         if checks:
             phase("testing")
-        test_result = _run_checks(task.checkout, checks)
+        test_result = _run_checks(task.checkout, checks, folder / "checks.json")
         phase("staging_evidence")
         changes = _worktree_changes(task.checkout, approved_paths)
         code = parent
@@ -97,7 +109,8 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
             if len(diff) > MAX_FILE:
                 raise ValueError("The approved code diff exceeds the evidence size limit")
         commit = _stage_bundle(task, bundle, code if approved_paths else baseline, code,
-                               source["model"], answer, changes, test_result, diff)
+                               source["model"], answer, changes, test_result, diff,
+                               source.get("started_at"), source.get("updated_at"))
         atomic_write_json(checkpoint, {"task": expected, "bundle": bundle, "commit": commit, "parent": parent,
                                        "answer_digest": answer_digest, "code_commit": code if approved_paths else baseline,
                                        "code_policy": policy})
@@ -171,11 +184,11 @@ def _worktree_changes(checkout: Path, approved: tuple[str, ...]) -> list[str]:
             continue
         path = record[3:]
         if not approved:
-            raise ValueError("Read-only publication found checkout changes requiring review")
+            raise IncompleteTaskEvidence("Read-only publication found checkout changes requiring review")
         if record[:2] != "??" and record[0] != " ":
-            raise ValueError("Publication requires an untouched Git index")
+            raise IncompleteTaskEvidence("Publication requires an untouched Git index")
         if path not in approved or (checkout / path).is_symlink():
-            raise ValueError("Checkout contains an unapproved path or symlink")
+            raise IncompleteTaskEvidence("Checkout contains an unapproved path or symlink")
         changes.append(path)
     return sorted(changes)
 
@@ -192,6 +205,10 @@ def _stage_code(checkout: Path, parent: str, changes: list[str], task_id: str, *
         git("read-tree", parent)
         if changes:
             git("add", "-A", "--", *changes)
+            try:
+                git("diff", "--cached", "--check", parent, "--", *changes)
+            except subprocess.CalledProcessError:
+                raise IncompleteTaskEvidence("The approved changes failed Git's staged whitespace check") from None
         tree = git("write-tree")
         if tree_only:
             return tree
@@ -202,15 +219,57 @@ def _stage_code(checkout: Path, parent: str, changes: list[str], task_id: str, *
                    "commit-tree", tree, "-p", parent, "-m", f"Implement approved task {task_id}")
 
 
-def _run_checks(checkout: Path, checks: tuple[tuple[str, ...], ...]) -> str:
+def _normalize_json_whitespace(checkout: Path, changes: list[str]) -> None:
+    """Normalize only valid JSON where physical line endings cannot be inside strings."""
+    for changed in changes:
+        path = checkout / changed
+        if path.suffix.casefold() != ".json" or not path.is_file() or path.stat().st_size > MAX_FILE:
+            continue
+        content = path.read_bytes()
+        normalized = re.sub(rb"[ \t]+(?=\r?$)", b"", content, flags=re.MULTILINE)
+        normalized = re.sub(rb"(\r?\n)(?:\r?\n)+\Z", rb"\1", normalized)
+        if normalized == content:
+            continue
+        try:
+            json.loads(content.decode("utf-8"))
+        except (UnicodeError, ValueError, RecursionError):
+            continue
+        temp = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temp = Path(stream.name)
+                stream.write(normalized)
+                stream.flush()
+                os.fsync(stream.fileno())
+            shutil.copymode(path, temp)
+            temp.replace(path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+
+
+def _run_checks(checkout: Path, checks: tuple[tuple[str, ...], ...], report: Path) -> str:
     if not checks:
         return "OpenCode exited successfully. No independent tests were run by the publisher."
+    results = []
     for index, command in enumerate(checks, 1):
-        completed = subprocess.run(command, cwd=checkout, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        if completed.returncode:
-            raise ValueError(f"Approved check {index} exited with code {completed.returncode}")
-    return f"All {len(checks)} locally approved checks exited successfully."
+        started = utc_now()
+        try:
+            completed = subprocess.run(command, cwd=checkout, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            status, exit_code = "exited", completed.returncode
+        except subprocess.TimeoutExpired:
+            status, exit_code = "timeout", None
+        except OSError:
+            status, exit_code = "launch_failed", None
+        results.append({"approved_check": index, "started_at": started, "finished_at": utc_now(),
+                        "status": status, "exit_code": exit_code})
+        atomic_write_json(report, {"results": results})
+        if exit_code != 0:
+            raise IncompleteTaskEvidence(f"Approved check {index} {status}. Exit code {exit_code}.")
+    return (f"All {len(checks)} locally approved checks exited successfully.\n\n"
+            + "\n".join(f"- Check {row['approved_check']} exited {row['exit_code']} "
+                        f"({row['started_at']} – {row['finished_at']})" for row in results))
 
 
 def _changed_paths(checkout: Path, start: str, end: str) -> list[str]:
@@ -233,12 +292,14 @@ def _check_base(checkout: Path, baseline: str, parent: str, root: str) -> None:
 
 def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, model: str | None,
                   answer: bytes | None = None, changes: list[str] | None = None,
-                  test_result: str = "", diff: bytes | None = None) -> str:
+                  test_result: str = "", diff: bytes | None = None, started: str | None = None,
+                  finished: str | None = None) -> str:
     def document(value) -> bytes:
         return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
     files = {
-        "instruction.json": document({"task_id": task.task_id, "objective": task.objective}),
+        "instruction.json": document({"task_id": task.task_id, "objective": task.objective,
+                                      "acceptance_criteria": task.acceptance_criteria}),
         "status.json": document({"task_id": task.task_id, "status": "COMPLETED", "review_branch": task.branch,
                                  "evidence_path": bundle, "commit_after": baseline}),
         "commit_hash.txt": (baseline + "\n").encode("ascii"),
@@ -246,7 +307,8 @@ def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, mod
         "changed_files.txt": ("\n".join(changes or ["No project files changed."]) + "\n").encode(),
         "test_results.md": (test_result + "\n").encode(),
         "limitations.md": b"Completion records checks that ran. Technical acceptance requires independent review.\n",
-        "worker_result.json": document({"exit_code": 0, "model": model}),
+        "worker_result.json": document({"exit_code": 0, "model": model,
+                                        "started_at": started, "finished_at": finished}),
     }
     if answer is not None:
         files[WORKER_ANSWER] = answer

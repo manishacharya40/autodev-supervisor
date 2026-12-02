@@ -79,6 +79,8 @@ class WorkerTask:
     repository: str
     branch: str
     objective: str
+    acceptance_criteria: tuple[str, ...] = ()
+    required_source_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,7 @@ class WorkerResult:
     model: str | None
     reason: str | None = None
     retry_at: float | None = None
+    detail: str | None = None
 
 
 def _origin_repository(url: str) -> str:
@@ -120,6 +123,13 @@ def _check_checkout(task: WorkerTask, state: Path) -> Path:
         raise ValueError("Git origin does not match the registered repository")
     if _git(path, "symbolic-ref", "--short", "HEAD") != task.branch:
         raise ValueError("Worker checkout is on a different branch")
+    for source in task.required_source_paths:
+        tracked = _git(path, "--literal-pathspecs", "ls-tree", "HEAD", "--", source)
+        if not tracked.startswith(("100644 blob ", "100755 blob ")) or not (path / source).is_file():
+            ignored = subprocess.run(["git", "-C", str(path), "check-ignore", "-q", "--", source],
+                                     check=False, timeout=10).returncode == 0
+            cause = "ignored by Git" if ignored else "absent from the tracked checkout"
+            raise ValueError(f"Required source {source} is {cause}")
     return path
 
 
@@ -129,6 +139,10 @@ class OperatorStopped(Exception):
 
 class WorkerTimedOut(Exception):
     pass
+
+
+class IncompleteTaskEvidence(ValueError):
+    """The implementation or its test evidence needs corrective review."""
 
 
 class WorkerRunner:
@@ -171,6 +185,11 @@ class WorkerRunner:
                         publish: Callable[[WorkerTask, Path], None]) -> WorkerResult:
         if self.mode(task.project_id) != ProjectMode.RUNNING:
             return WorkerResult(task, "publication_wait", model, "project_not_running")
+        diagnosis = folder / "publication_diagnosis.json"
+        if diagnosis.is_file():
+            previous = json.loads(diagnosis.read_bytes())
+            return WorkerResult(task, "evidence_missing", model, "publication_evidence_incomplete",
+                                detail=previous["detail"])
         retry_path = folder / "publication_retry.json"
         attempts = 0
         if retry_path.is_file():
@@ -188,6 +207,10 @@ class WorkerRunner:
             upstream.atomic_write_json(retry_path, {"attempts": attempts, "retry_at": retry_at, "reason": str(exc)})
             return WorkerResult(task, "publication_wait" if retry_at else "blocked", model,
                                 str(exc) if retry_at else "publication_retries_exhausted", retry_at)
+        except IncompleteTaskEvidence as exc:
+            detail = upstream.redact_secrets(str(exc))[:500]
+            upstream.atomic_write_json(diagnosis, {"detail": detail, "observed_at": upstream.utc_now()})
+            return WorkerResult(task, "evidence_missing", model, "publication_evidence_incomplete", detail=detail)
         except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
             upstream.atomic_write_json(folder / "publication_phase.json",
                                        {"state": "blocked", "observed_at": upstream.utc_now()})
@@ -202,25 +225,32 @@ class WorkerRunner:
         except FileNotFoundError:
             old = None
         recoveries = 0
+        head = _git(path, "rev-parse", "HEAD")
+        identity = {"project": task.project_id, "task": task.task_id, "checkout": str(path), "baseline": head,
+                    "repository": task.repository.lower(), "branch": task.branch, "objective": task.objective}
+        if task.acceptance_criteria:
+            identity["acceptance_criteria"] = list(task.acceptance_criteria)
         if old is not None:
-            if type(old) is not dict:
+            if type(old) is not dict or old.get("identity") != identity:
                 raise ValueError("Task already ran or needs crash reconciliation")
+            if (old.get("status") in {"failed", "crashed", "interrupted", "evidence_missing"}
+                    and old.get("reason") != "operator_stop_needs_reconciliation"
+                    and models.settings.get("require_worker_report") is True):
+                return WorkerResult(task, old["status"], old["model"], old["reason"])
             recoveries = old.get("crash_recoveries", 0)
             if old.get("status") not in {"provider_wait", "switching_models"}:
                 owned = old.get("worker_process") or {}
                 state, fingerprint = process_identity(owned.get("pid"))
-                if not (old.get("status") == "running" and models.settings.get("opencode_readonly") is True
-                        and owned.get("identity") and recoveries < 2
+                exited = (old.get("status") == "running" and owned.get("identity")
                         and old.get("stop_generation") == self.stop_generation(task.project_id)
-                        and (state == "gone" or (state == "live" and fingerprint != owned["identity"]))
-                        and not _git(path, "status", "--porcelain")):
+                        and (state == "gone" or (state == "live" and fingerprint != owned["identity"])))
+                clean_retry = (exited and models.settings.get("opencode_readonly") is True and recoveries < 2
+                               and not _git(path, "status", "--porcelain"))
+                if not clean_retry:
+                    if exited and models.settings.get("require_worker_report") is True:
+                        return WorkerResult(task, "crashed", old["model"], "worker_crash_needs_reconciliation")
                     raise ValueError("Task already ran or needs crash reconciliation")
                 recoveries += 1
-        head = _git(path, "rev-parse", "HEAD")
-        identity = {"project": task.project_id, "task": task.task_id, "checkout": str(path), "baseline": head,
-                    "repository": task.repository.lower(), "branch": task.branch, "objective": task.objective}
-        if old is not None and old.get("identity") != identity:
-            raise ValueError("Task or Git baseline changed since its previous checkpoint")
         if old is None and _git(path, "status", "--porcelain"):
             raise ValueError("A new task needs a clean pilot worktree")
 
@@ -315,6 +345,12 @@ class WorkerRunner:
                 return save("failed", model_id, "worker_launch_failed")
             finish_runtime()
             if failure is None:
+                if exit_code < 0 or (os.name == "nt" and exit_code >= 0xC0000000):
+                    return save("crashed" if models.settings.get("require_worker_report") is True else "failed",
+                                model_id, f"OpenCode exit code {exit_code}")
+                if (exit_code == 0 and models.settings.get("require_worker_report") is True
+                        and not (folder / WORKER_ANSWER).is_file()):
+                    return save("evidence_missing", model_id, "worker_report_missing")
                 return save("succeeded" if not exit_code else "failed", model_id,
                             None if not exit_code else f"OpenCode exit code {exit_code}")
             models.record_model_failure(model, failure)
@@ -336,6 +372,11 @@ class WorkerRunner:
         env = {**base_env, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
         command = [str(models.settings["opencode_executable"]), "run", "--dir", str(path),
                    "--model", model, "--format", "json", "--", task.objective]
+        if task.acceptance_criteria:
+            command[-1] += "\nAcceptance criteria. Report evidence for each item and flag gaps:\n"
+            command[-1] += "\n".join(f"- {item}" for item in task.acceptance_criteria)
+        if models.settings.get("require_worker_report") is True:
+            command[-1] += "\nReport actual work, checks and outcomes. Clearly identify checks you did not run."
         if models.provider == "opencode" or models.settings.get("opencode_diagnostics") is True:
             command[1:1] = ["--print-logs", "--log-level", "INFO"]
         if resumed:
@@ -426,7 +467,10 @@ class WorkerRunner:
             if exit_code == 0 and failure is None and models.settings.get("capture_worker_answer") is True:
                 stdout.seek(offsets[0])
                 answer = _final_answer(stdout.read(MAX_ANSWER_LOG_BYTES + 1))
-                if answer is not None:
+                if answer is not None and not (
+                        models.settings.get("require_worker_report") is True
+                        and answer.strip().casefold().rstrip(".!") in {"done", "ok", "completed", "success", "n/a", "todo", "tbd"}
+                ):
                     upstream.atomic_write_text(folder / WORKER_ANSWER, answer)
                 else:
                     (folder / WORKER_ANSWER).unlink(missing_ok=True)

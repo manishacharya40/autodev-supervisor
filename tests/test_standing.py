@@ -6,6 +6,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from autodev.github import _review_digest
 from autodev.pilot import Pilot
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
@@ -58,6 +59,124 @@ class StandingPlanTests(unittest.TestCase):
         circular = [*self.entries[:2], {**self.entries[2], "on_reject": "first"}]
         with self.assertRaisesRegex(ValueError, "later approved tasks"):
             StandingPlan(circular)
+
+    def test_unsuccessful_terminal_states_queue_diagnosis_without_an_evidence_commit(self):
+        pilot = object.__new__(Pilot)
+        pilot.router = self.router
+        task = Mock(project_id="first", repository="sandbox/first", objective="Read requirements",
+                    acceptance_criteria=("Check headings",))
+        outcomes = (("failed", "OpenCode exit code 7", "FAILED"),
+                    ("crashed", "worker_crash_needs_reconciliation", "CRASHED"),
+                    ("interrupted", "Worker timed out after 30s. PRIVATE_LOG_VALUE", "TIMEOUT"),
+                    ("evidence_missing", "worker_report_missing", "EVIDENCE_MISSING"))
+        for index, (state, reason, outcome) in enumerate(outcomes):
+            with self.subTest(state=state):
+                task.task_id = f"JOB-{index}"
+                result = WorkerResult(task, state, "fixture/free", reason)
+                queued = pilot._queue_diagnosis(result)
+                self.assertEqual(pilot._queue_diagnosis(result), queued)
+                self.assertEqual(queued.evidence_commit, "")
+                self.assertEqual(json.loads(queued.failure)["outcome"], outcome)
+                self.assertNotIn("PRIVATE_LOG_VALUE", queued.failure)
+
+    def test_authenticated_failed_review_dispatches_scoped_correction_after_restart(self):
+        result = self.router.enqueue("first", "first", "sandbox/first", "", failure="worker failed")
+        desktop = Mock()
+        desktop.submit.return_value = Delivery.SUBMITTED
+        self.assertEqual(self.router.pump_one(desktop), result)
+        with self.assertRaisesRegex(ValueError, "cannot approve"):
+            self.router.record_receipt(Receipt(result, "fixture", "failure-receipt", "pass"))
+        with self.assertRaisesRegex(ValueError, "active review binding"):
+            self.router.record_receipt(Receipt(result, "untrusted", "failure-receipt", "reject", "Read more"))
+        self.router.record_receipt(Receipt(result, "fixture", "failure-receipt", "reject", "Check the second line."))
+        plan = StandingPlan([{"task_id": "first", "objective": "Read the README", "on_pass": "second",
+                              "acceptance_criteria": ["Identify the heading"]}, self.entries[2]],
+                            dynamic_corrections=True)
+        router = ReviewRouter(self.database)
+        correction, reason = plan.next_task(router, "first")
+        self.assertEqual(reason, "correction_required")
+        self.assertNotIn("publish_paths", correction)
+        self.assertIn("Check the second line.", correction["objective"])
+        self.assertEqual(correction["acceptance_criteria"], ["Identify the heading"])
+        self.assertEqual(plan.next_task(ReviewRouter(self.database), "first")[0]["task_id"], correction["task_id"])
+        self.review("first", correction["task_id"], "pass")
+        self.assertEqual(plan.next_task(router, "first")[0]["task_id"], "second")
+
+    def test_dynamic_readonly_correction_budget_is_bounded(self):
+        plan = StandingPlan([{"task_id": "first", "objective": "Read the README"}], dynamic_corrections=True)
+        desktop = Mock()
+        desktop.submit.return_value = Delivery.SUBMITTED
+        for index in range(3):
+            entry, _ = plan.next_task(self.router, "first")
+            review = self.router.enqueue("first", entry["task_id"], "sandbox/first", "", failure="failed")
+            self.router.pump_one(desktop)
+            self.router.record_receipt(Receipt(review, "fixture", f"receipt-{index}", "reject", "Read it again"))
+        self.assertEqual(plan.next_task(self.router, "first"), (None, "correction_limit_exhausted"))
+
+    def test_scheduler_routes_failed_work_to_a_correction_and_advances(self):
+        key = "alpha"
+        plan = StandingPlan([
+            {"task_id": "TASK-1", "objective": "Read the README", "on_pass": "TASK-2"},
+            {"task_id": "TASK-2", "objective": "Read the license"},
+        ], dynamic_corrections=True)
+        root = self.database.parent
+        config = root / "failure-pilot.json"
+        config.write_text(json.dumps({"state": "pilot", "projects": [{
+            "id": key, "name": key, "repository": "owner/alpha", "branch": "development", "checkout": key,
+            "evidence_root": "exchange", "publish_readonly": True,
+            "conversation_url": sandbox_conversation(3, key),
+            "receipts": {"repository": "owner/receipts", "issue": 1, "author_id": 2, "app_id": 3},
+            "opencode": {"provider": "opencode", "credential_profile": "fixture",
+                         "settings": {"opencode_executable": "opencode"}},
+        }]}))
+        pilot = Pilot(config)
+        pilot.register()
+        comments, tasks = [], []
+        finished = Event()
+        pilot.github = Mock()
+        pilot.github.get.side_effect = lambda _: list(comments)
+
+        def simulate_delivery(review):
+            payload = {"request_id": review.request_id, "binding": _review_digest(review), "verdict": "pass"}
+            if review.task_id == "TASK-1":
+                self.assertEqual(review.evidence_commit, "")
+                self.assertEqual(json.loads(review.failure)["outcome"], "FAILED")
+                payload.update(verdict="reject", correction="Read and report the exact README heading.")
+            comments.append({"id": len(comments) + 1, "issue_url": "https://api.github.com/repos/owner/receipts/issues/1",
+                             "user": {"id": 2}, "performed_via_github_app": {"id": 3},
+                             "body": f"Checked.\n```autodev-receipt\n{json.dumps(payload)}\n```"})
+            return Delivery.SUBMITTED
+
+        pilot.desktop = Mock()
+        pilot.desktop.submit.side_effect = simulate_delivery
+
+        def simulate_worker(task, models, *, publish):
+            tasks.append(task.task_id)
+            if task.task_id == "TASK-1":
+                return WorkerResult(task, "failed", "fixture/free", "OpenCode exit code 5")
+            self.assertTrue(models.settings["opencode_readonly"])
+            pilot.router.enqueue(key, task.task_id, task.repository, "a" * 40)
+            return WorkerResult(task, "review_queued", "fixture/free")
+
+        def report(event, **_):
+            if event.get("standing_plan", {}).get("state") == "plan_complete":
+                finished.set()
+
+        stop = Event()
+        with patch("autodev.pilot.WorkerRunner") as runner, patch("builtins.print") as printed:
+            runner.return_value.execute.side_effect = simulate_worker
+            printed.side_effect = lambda value, **kwargs: report(json.loads(value), **kwargs)
+            scheduler = Thread(target=pilot._watch, args=(0.05, 1, {key: plan}, stop))
+            scheduler.start()
+            try:
+                self.assertTrue(finished.wait(12))
+            finally:
+                stop.set()
+                scheduler.join(5)
+        self.assertEqual(len(tasks), 3)
+        self.assertTrue(tasks[1].startswith("correction-"))
+        self.assertEqual((tasks[0], tasks[-1]), ("TASK-1", "TASK-2"))
+        self.assertEqual(pilot.desktop.submit.call_count, 3)
 
     def test_combined_scheduler_keeps_other_projects_moving_after_withhold(self):
         root = self.database.parent

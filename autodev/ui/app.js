@@ -20,7 +20,8 @@ const workerLabels = {
   starting: ["Starting worker", "wait"], running: ["Run started", ""],
   switching_models: ["Switching models", "wait"], provider_wait: ["Waiting for model", "wait"],
   succeeded: ["Worker finished", "good"], failed: ["Failed", "error"],
-  interrupted: ["Interrupted", "error"], blocked: ["Blocked", "error"]
+  interrupted: ["Interrupted", "error"], blocked: ["Blocked", "error"],
+  crashed: ["Crashed", "error"], evidence_missing: ["Evidence missing", "error"]
 };
 function node(tag, value, style) {
   const item = document.createElement(tag);
@@ -91,6 +92,7 @@ setupForm(projectDialog, "/api/projects", data => {
     else delete data[field];
   }
   data.publish_worker_answer = data.publish_worker_answer === "on";
+  data.allow_dynamic_readonly_corrections = data.allow_dynamic_readonly_corrections === "on";
   return data;
 });
 setupForm(handoverDialog, "/api/handover", data => data);
@@ -300,11 +302,16 @@ function renderProject(project, open) {
       const row = body.insertRow();
       row.insertCell().textContent = entry.task_id;
       row.insertCell().textContent = entry.verdict ?? entry.state;
+      const evidenceCell = row.insertCell();
+      if (!entry.evidence_commit) {
+        evidenceCell.textContent = "Diagnostic review";
+        continue;
+      }
       const evidence = node("a", entry.evidence_commit.slice(0, 10));
       evidence.href = `https://github.com/${project.repository}/commit/${entry.evidence_commit}`;
       evidence.target = "_blank";
       evidence.rel = "noopener noreferrer";
-      row.insertCell().append(evidence);
+      evidenceCell.append(evidence);
     }
     details.append(node("h3", "Task history"), table);
   }
@@ -376,8 +383,17 @@ async function refresh() {
     if (!response.ok) throw new Error("Status unavailable");
     const state = await response.json();
     resourcePolicy = state.resources;
-    document.querySelector("#service-status").textContent = state.service
-      ? [state.service.state.replaceAll("_", " "), state.service.reason].filter(Boolean).join(" · ") : "";
+    const runtime = state.runtime;
+    const health = Object.entries(state.health ?? {})
+      .filter(([, signal]) => signal.stale || signal.errors)
+      .map(([name, signal]) => `${name.replaceAll("_", " ")} ${signal.stale ? "heartbeat stale" : "reported an error"}`);
+    const service = state.service
+      ? [state.service.state.replaceAll("_", " "), state.service.reason] : [];
+    const badge = [runtime?.release, runtime?.commit, runtime?.outdated ? "Installed release differs from running release" : null,
+      ...service, ...health].filter(Boolean).join(" · ");
+    const serviceStatus = document.querySelector("#service-status");
+    serviceStatus.textContent = badge;
+    serviceStatus.title = runtime ? [runtime.executable, runtime.module, `PID ${runtime.pid}`].join("\n") : "";
     const selected = document.activeElement?.dataset;
     const open = new Set([...board.querySelectorAll("details[open]")].map(item => item.dataset.project));
     controlToken = state.control_token;

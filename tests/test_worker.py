@@ -8,6 +8,7 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from autodev.model_failover import DiscoveryResult, ModelInfo, ProviderUnavailable, utc_now
@@ -15,7 +16,7 @@ from autodev.github import TransientGitHubError
 from autodev.opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from autodev.routing import ReviewRouter
 from autodev.sandbox import sandbox_conversation
-from autodev.worker import WorkerRunner, WorkerTask
+from autodev.worker import IncompleteTaskEvidence, WorkerRunner, WorkerTask
 
 
 WORKER = """import json, os, sys, time
@@ -138,6 +139,29 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result.status, "succeeded")
         started.assert_called_once_with(task, "fixture/first")
 
+    def test_zero_exit_without_report_retains_logs_and_does_not_repeat_after_restart(self):
+        task, models = self.setup_task("missing-report")
+        models.settings.update(capture_worker_answer=True, require_worker_report=True)
+        publisher = Mock()
+        first = self.runner.execute(task, models, publish=publisher)
+        self.assertEqual((first.status, first.reason), ("evidence_missing", "worker_report_missing"))
+        logs = self.root / "state/missing-report/TASK-1/stdout.log"
+        self.assertTrue(logs.read_bytes())
+        restart = WorkerRunner(self.root / "state")
+        self.assertEqual(restart.execute(task, models, publish=publisher), first)
+        models.select.assert_called_once()
+        publisher.assert_not_called()
+
+    def test_ignored_required_source_is_reported_before_launch(self):
+        task, models = self.setup_task("required-source")
+        (task.checkout / "data").mkdir()
+        (task.checkout / "data/module.py").write_text("# source\n")
+        (task.checkout / ".git/info/exclude").write_text("data/\n")
+        with self.assertRaisesRegex(ValueError, "Required source data/module.py is ignored by Git"):
+            self.runner.execute(replace(task, required_source_paths=("data/module.py",)), models)
+        models.select.assert_not_called()
+        self.assertTrue((task.checkout / "data/module.py").is_file())
+
     def test_publication_failure_can_resume_without_running_opencode_twice(self):
         task, models = self.setup_task("publish")
         publisher = Mock(side_effect=[OSError("Publication interrupted"), None])
@@ -164,6 +188,17 @@ class WorkerTests(unittest.TestCase):
         publisher.assert_called_once()
         with patch("autodev.worker.time.time", return_value=first.retry_at + 1):
             self.assertEqual(restarted.execute(task, models, publish=publisher).status, "review_queued")
+        models.select.assert_called_once()
+
+    def test_publication_diagnosis_survives_restart_without_retesting(self):
+        task, models = self.setup_task("failed-check")
+        publisher = Mock(side_effect=IncompleteTaskEvidence("Approved check 2 exited. Exit code 1."))
+        result = self.runner.execute(task, models, publish=publisher)
+        self.assertEqual(result.status, "evidence_missing")
+        self.assertIn("Exit code 1", result.detail)
+        restarted = WorkerRunner(self.root / "state")
+        self.assertEqual(restarted.execute(task, models, publish=publisher), result)
+        publisher.assert_called_once()
         models.select.assert_called_once()
 
     def test_timeout_keeps_a_sanitized_startup_stage(self):

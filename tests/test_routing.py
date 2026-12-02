@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
+from unittest.mock import patch
 
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import SimulatedDesktop, demonstrate, sandbox_conversation
@@ -135,6 +137,58 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(self.router.pump_one(self.desktop))
         self.router.retry_known_block(first.request_id)
         self.assertEqual(self.router.pump_one(self.desktop), first)
+
+    def test_pre_send_retry_is_durable_and_bounded(self):
+        request = self.enqueue()
+        attempts = []
+
+        class BlockedTransport:
+            def submit(self, review):
+                attempts.append(review.request_id)
+                return Delivery.BLOCKED_BEFORE_SEND
+
+        transport = BlockedTransport()
+        for timestamp in (100, 105, 115, 135):
+            router = ReviewRouter(self.path)
+            with patch("autodev.routing.time.time", return_value=timestamp):
+                self.assertEqual(router.pump_one(transport), request)
+                self.assertIsNone(router.pump_one(transport))
+        with patch("autodev.routing.time.time", return_value=1000):
+            self.assertIsNone(router.pump_one(transport))
+        self.assertEqual(attempts, [request.request_id] * 4)
+
+    def test_receipt_deadline_is_flagged_once_and_a_late_receipt_still_reconciles(self):
+        request = self.enqueue()
+        self.router.pump_one(self.desktop)
+        with patch("autodev.routing.time.time", return_value=4_000_000_000):
+            self.assertTrue(self.router.flag_expired_receipt(request.request_id, 180))
+            self.assertFalse(ReviewRouter(self.path).flag_expired_receipt(request.request_id, 180))
+        self.assertEqual(self.router.review_state(request.request_id), "uncertain")
+        self.assertIsNone(self.router.pump_one(self.desktop))
+        self.assertEqual(self.desktop.deliveries, [request])
+        self.assertTrue(self.router.record_receipt(self.receipt(request)))
+
+    def test_sqlite_writer_wait_retries_without_losing_prior_review(self):
+        original = self.enqueue()
+        blocker = sqlite3.connect(self.path)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            started = Event()
+            with ThreadPoolExecutor() as executor:
+                def enqueue():
+                    started.set()
+                    return self.enqueue(task="TASK-2")
+
+                pending = executor.submit(enqueue)
+                self.assertTrue(started.wait(1))
+                self.assertFalse(Event().wait(1.15))
+                self.assertFalse(pending.done())
+                blocker.commit()
+                second = pending.result(timeout=3)
+            self.assertEqual(self.router.review_state(original.request_id), "queued")
+            self.assertEqual(self.router.review_state(second.request_id), "queued")
+        finally:
+            blocker.close()
 
     def test_handover_requires_matching_ack_and_rejects_outgoing_generation(self):
         previous = self.enqueue()

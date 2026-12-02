@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -29,13 +30,19 @@ def main() -> int:
     if hashlib.sha256(payload).hexdigest() != PYTHON_SHA256:
         raise RuntimeError("CPython embed package SHA-256 did not match the pinned release")
     installer = Path(__file__).resolve().parent
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=installer, text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=installer, text=True).strip():
+        raise RuntimeError("Commit release inputs before building the installer")
     with TemporaryDirectory(prefix="autodev-python-") as temp:
         runtime = Path(temp) / "runtime"
         with ZipFile(io.BytesIO(payload)) as archive:
             archive.extractall(runtime)
         (runtime / "python313._pth").write_text("python313.zip\n.\n..\n", encoding="ascii")
+        release = Path(temp) / "release.json"
+        release.write_text(json.dumps({"release": args.release, "commit": commit}), encoding="utf-8")
         subprocess.run([args.makensis, "-V2", f"-DRELEASE={args.release}",
-                        f"-DOUTPUT={output}", f"-DRUNTIME_DIRECTORY={runtime}", "AutoDev.nsi"],
+                        f"-DOUTPUT={output}", f"-DRUNTIME_DIRECTORY={runtime}", f"-DRELEASE_METADATA={release}",
+                        "AutoDev.nsi"],
                        cwd=installer, check=True)
     print(f"{hashlib.sha256(output.read_bytes()).hexdigest()}  {output.name}")
     return 0

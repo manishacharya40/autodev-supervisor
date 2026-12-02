@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Protocol
 from uuid import UUID, uuid4
 
@@ -48,6 +49,7 @@ class Review:
     conversation_url: str
     generation: int
     receipt_source: str
+    failure: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,7 @@ class Receipt:
     source: str
     receipt_id: str
     verdict: str
+    correction: str | None = None
 
 
 @dataclass(frozen=True)
@@ -174,17 +177,36 @@ class ReviewRouter:
         self.database = Path(database).resolve()
         self.database.parent.mkdir(parents=True, exist_ok=True)
         self.lock_path = self.database.with_suffix(".desktop.lock")
-        with closing(sqlite3.connect(self.database, timeout=10)) as db:
-            db.execute("PRAGMA journal_mode = WAL")
-            db.executescript(SCHEMA)
+        with closing(sqlite3.connect(self.database, timeout=1)) as db:
+            self._acquire(db, "PRAGMA journal_mode = WAL")
+            self._acquire(db, SCHEMA, script=True)
+        with self.transaction() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(reviews)")}
+            for name, definition in (("failure", "TEXT"), ("correction", "TEXT"),
+                                     ("send_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("send_after", "REAL NOT NULL DEFAULT 0")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE reviews ADD COLUMN {name} {definition}")
+
+    @staticmethod
+    def _acquire(db: sqlite3.Connection, statement: str, *, script: bool = False) -> None:
+        for attempt in range(4):
+            try:
+                (db.executescript if script else db.execute)(statement)
+                return
+            except sqlite3.OperationalError as exc:
+                if (getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                        or attempt == 3):
+                    raise
+                time.sleep(0.05 * 2 ** attempt)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.database, timeout=10)) as db:
+        with closing(sqlite3.connect(self.database, timeout=1)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
             with db:
-                db.execute("BEGIN IMMEDIATE")
+                self._acquire(db, "BEGIN IMMEDIATE")
                 yield db
 
     def register(self, project_id: str, name: str, repository: str, conversation_url: str,
@@ -202,8 +224,10 @@ class ReviewRouter:
                 (project_id, name, repository.lower(), conversation_url, conversation_id, receipt_source),
             )
 
-    def enqueue(self, project_id: str, task_id: str, repository: str, evidence_commit: str) -> Review:
-        if not TASK.fullmatch(task_id) or not COMMIT.fullmatch(evidence_commit):
+    def enqueue(self, project_id: str, task_id: str, repository: str, evidence_commit: str, *,
+                failure: str | None = None) -> Review:
+        if (not TASK.fullmatch(task_id) or
+                (not COMMIT.fullmatch(evidence_commit) if failure is None else bool(evidence_commit))):
             raise ValueError("A task ID and full immutable evidence commit are required")
         with self.transaction() as db:
             project = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
@@ -212,16 +236,16 @@ class ReviewRouter:
             prior = db.execute("SELECT * FROM reviews WHERE project_id=? AND task_id=?",
                                (project_id, task_id)).fetchone()
             if prior is not None:
-                if prior["evidence_commit"] != evidence_commit:
+                if (prior["evidence_commit"], prior["failure"]) != (evidence_commit, failure):
                     raise ValueError("A different evidence commit already owns this task ID")
                 return self._review(prior)
             review = Review(uuid4().hex, project_id, task_id, project["repository"], evidence_commit,
-                            project["conversation_url"], project["generation"], project["receipt_source"])
+                            project["conversation_url"], project["generation"], project["receipt_source"], failure)
             db.execute(
                 "INSERT INTO reviews (request_id,project_id,task_id,repository,evidence_commit,conversation_url,"
-                "generation,receipt_source,state) VALUES (?,?,?,?,?,?,?,?,'queued')",
+                "generation,receipt_source,failure,state) VALUES (?,?,?,?,?,?,?,?,?,'queued')",
                 (review.request_id, review.project_id, review.task_id, review.repository, review.evidence_commit,
-                 review.conversation_url, review.generation, review.receipt_source),
+                 review.conversation_url, review.generation, review.receipt_source, failure),
             )
             self._event(db, review.request_id, "queued")
             return review
@@ -264,19 +288,23 @@ class ReviewRouter:
                     self._transition(db, row["request_id"], "uncertain")
                 row = db.execute("""
                     SELECT r.* FROM reviews r JOIN projects p USING(project_id)
-                    WHERE r.state='queued' AND p.paused=0 AND r.generation=p.generation
+                    WHERE (r.state='queued' OR (r.state='blocked' AND r.send_attempts BETWEEN 1 AND 3))
+                    AND r.send_after<=? AND p.paused=0 AND r.generation=p.generation
                     AND NOT EXISTS (
                         SELECT 1 FROM handovers h WHERE h.project_id=r.project_id AND h.activated_at IS NULL
                     )
                     AND NOT EXISTS (
                         SELECT 1 FROM reviews other WHERE other.project_id=r.project_id
+                        AND other.request_id!=r.request_id
                         AND other.state IN ('submitted','blocked','uncertain')
                     )
                     ORDER BY r.sequence LIMIT 1
-                """).fetchone()
+                """, (time.time(),)).fetchone()
                 if row is None:
                     return None
                 review = self._review(row)
+                db.execute("UPDATE reviews SET send_attempts=send_attempts+1 WHERE request_id=?",
+                           (review.request_id,))
                 self._transition(db, review.request_id, "sending")
 
             try:
@@ -291,14 +319,23 @@ class ReviewRouter:
 
     def _finish_send(self, request_id: str, outcome: Delivery) -> None:
         with self.transaction() as db:
-            row = db.execute("SELECT state FROM reviews WHERE request_id=?", (request_id,)).fetchone()
+            row = db.execute("SELECT state,send_attempts FROM reviews WHERE request_id=?", (request_id,)).fetchone()
             if row["state"] == "sending":
                 self._transition(db, request_id, outcome.value)
+                if outcome == Delivery.BLOCKED_BEFORE_SEND and row["send_attempts"] < 4:
+                    db.execute("UPDATE reviews SET send_after=? WHERE request_id=?",
+                               (time.time() + 5 * 2 ** (row["send_attempts"] - 1), request_id))
             # Authenticated receipts can arrive before the adapter returns.
 
     def record_receipt(self, receipt: Receipt) -> bool:
         if not receipt.receipt_id.strip() or receipt.verdict not in {"pass", "reject", "withhold"}:
             raise ValueError("Receipt must carry an external ID and recognized verdict")
+        if receipt.review.failure is not None and receipt.verdict == "pass":
+            raise ValueError("A failure notice cannot approve the work")
+        if receipt.correction is not None and (
+                receipt.verdict != "reject" or type(receipt.correction) is not str
+                or not receipt.correction.strip() or len(receipt.correction) > 2000):
+            raise ValueError("A correction must be a bounded objective on a rejection")
         with self.transaction() as db:
             row = db.execute("""
                 SELECT r.*, p.generation AS active_generation, p.conversation_url AS active_conversation
@@ -310,13 +347,14 @@ class ReviewRouter:
                     or row["receipt_source"] != receipt.source):
                 raise ValueError("Receipt does not match the active review binding")
             if row["state"] == "reviewed":
-                if (row["receipt_id"], row["verdict"]) != (receipt.receipt_id, receipt.verdict):
+                if (row["receipt_id"], row["verdict"], row["correction"]) != (
+                        receipt.receipt_id, receipt.verdict, receipt.correction):
                     raise ValueError("A conflicting receipt already closed this review")
                 return False
             if row["state"] not in {"sending", "submitted", "uncertain"}:
                 raise ValueError("Review has no recorded send attempt")
-            db.execute("UPDATE reviews SET receipt_id=?, verdict=? WHERE request_id=?",
-                       (receipt.receipt_id, receipt.verdict, receipt.review.request_id))
+            db.execute("UPDATE reviews SET receipt_id=?, verdict=?, correction=? WHERE request_id=?",
+                       (receipt.receipt_id, receipt.verdict, receipt.correction, receipt.review.request_id))
             self._transition(db, receipt.review.request_id, "reviewed")
             return True
 
@@ -325,6 +363,7 @@ class ReviewRouter:
             row = db.execute("SELECT state FROM reviews WHERE request_id=?", (request_id,)).fetchone()
             if row is None or row["state"] != "blocked":
                 raise ValueError("Only a verified pre-send block can be retried")
+            db.execute("UPDATE reviews SET send_attempts=0,send_after=0 WHERE request_id=?", (request_id,))
             self._transition(db, request_id, "queued")
 
     def prepare_handover(self, project_id: str, conversation_url: str, snapshot_digest: str) -> Handover:
@@ -447,6 +486,26 @@ class ReviewRouter:
                 raise ValueError("Unknown review request")
             return row[0]
 
+    def flag_expired_receipt(self, request_id: str, timeout: int) -> bool:
+        """Escalate a late delivery for reconciliation while still accepting its receipt."""
+        with self.transaction() as db:
+            row = db.execute("""
+                SELECT state,
+                  (SELECT recorded_at FROM events WHERE request_id=r.request_id AND state='sending'
+                   ORDER BY sequence DESC LIMIT 1) AS sent_at
+                FROM reviews r WHERE request_id=? AND state IN ('submitted','uncertain')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM events WHERE request_id=r.request_id AND state='receipt_deadline_exceeded'
+                  )
+            """, (request_id,)).fetchone()
+            if (row is None or row["sent_at"] is None
+                    or time.time() - datetime.fromisoformat(row["sent_at"]).timestamp() < timeout):
+                return False
+            if row["state"] == "submitted":
+                self._transition(db, request_id, "uncertain")
+            self._event(db, request_id, "receipt_deadline_exceeded")
+            return True
+
     def register_standing_plan(self, project_id: str, digest: str) -> None:
         with self.transaction() as db:
             db.execute("INSERT OR IGNORE INTO standing_plans VALUES (?, ?)", (project_id, digest))
@@ -466,7 +525,7 @@ class ReviewRouter:
             if enabled is None:
                 raise ValueError("Unknown standing-plan project")
             reviews = {row["task_id"]: row for row in db.execute(
-                """SELECT task_id, state, verdict, evidence_commit, receipt_id, generation
+                """SELECT task_id, state, verdict, evidence_commit, receipt_id, generation, failure, correction
                    FROM reviews WHERE project_id=? ORDER BY sequence""", (project_id,),
             )}
         return ProjectMode(enabled["paused"]), bool(enabled["handover"]), reviews
@@ -497,7 +556,7 @@ class ReviewRouter:
     def _review(row: sqlite3.Row) -> Review:
         return Review(*(row[field] for field in (
             "request_id", "project_id", "task_id", "repository", "evidence_commit",
-            "conversation_url", "generation", "receipt_source"
+            "conversation_url", "generation", "receipt_source", "failure"
         )))
 
     @classmethod

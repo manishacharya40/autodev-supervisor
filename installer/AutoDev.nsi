@@ -27,6 +27,9 @@ Section "AutoDev Supervisor"
   !endif
   SetOutPath "$INSTDIR\versions\${RELEASE}"
   File "..\README.md"
+  !ifdef RELEASE_METADATA
+    File "${RELEASE_METADATA}"
+  !endif
   SetOutPath "$INSTDIR\versions\${RELEASE}\docs"
   File /r "..\docs\*.*"
   SetOutPath "$INSTDIR"

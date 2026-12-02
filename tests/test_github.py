@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from autodev.github import Evidence, GitHubReader, IssueReceiptReader, REQUIRED
+from autodev.github import Evidence, GitHubReader, IssueReceiptReader, REQUIRED, _review_digest
 from autodev.routing import ReviewRouter
 from autodev.sandbox import SimulatedDesktop, sandbox_conversation
 
@@ -38,11 +38,12 @@ class GitHubEvidenceTests(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.checkout), *args],
                               check=True, capture_output=True, text=True).stdout.strip()
 
-    def publish_fixture(self, *, tamper=False, extra=False):
+    def publish_fixture(self, *, tamper=False, extra=False, test_content=b"Fixture content\n"):
         for file in REQUIRED:
             (self.path / file).write_bytes(b"Fixture content\n")
         (self.path / "status.json").write_text(json.dumps(self.status), encoding="utf-8")
         (self.path / "commit_hash.txt").write_text(self.code + "\n", encoding="utf-8")
+        (self.path / "test_results.md").write_bytes(test_content)
         entries = []
         for file in sorted(self.path.iterdir()):
             data = file.read_bytes()
@@ -116,6 +117,29 @@ class GitHubEvidenceTests(unittest.TestCase):
             {"status": "ahead", "merge_base_commit": {"sha": sha}},
         ]
         self.assertEqual(self.enqueue(sha, gh).evidence_commit, sha)
+
+    def test_rejects_placeholder_test_report_even_when_manifest_matches(self):
+        sha = self.publish_fixture(test_content=b"TODO\n")
+        with self.assertRaisesRegex(ValueError, "placeholder: test_results.md"):
+            self.enqueue(sha, self.gh(sha))
+        self.assertFalse(self.router.activity())
+
+    def test_failure_review_receipt_with_correction_is_verified_on_the_configured_issue(self):
+        review = self.router.enqueue("sample", "BUILD-1", self.evidence.repository, "", failure="evidence missing")
+        prompt = self.reader.review_prompt(review, "exchange")
+        self.assertIn("No evidence commit is asserted", prompt)
+        self.assertNotIn("/tree/", prompt)
+        self.router.pump_one(SimulatedDesktop())
+        payload = {"request_id": review.request_id, "binding": _review_digest(review), "verdict": "reject",
+                   "correction": "Read the previous result and provide the missing test report."}
+        comment = {"id": 42, "issue_url": "https://api.github.com/repos/sandbox/receipts/issues/11",
+                   "user": {"id": 991}, "performed_via_github_app": {"id": 992},
+                   "body": f"Diagnosed.\n```autodev-receipt\n{json.dumps(payload)}\n```"}
+        gh = Mock(spec=GitHubReader, **{"get.return_value": [comment]})
+        receipt = self.reader.find(gh, review)
+        self.assertTrue(self.router.record_receipt(receipt))
+        self.assertEqual(receipt.correction, payload["correction"])
+        self.assertEqual(self.router.dispatch_snapshot("sample")[2]["BUILD-1"]["correction"], payload["correction"])
 
     def test_rejects_manifest_hash_mismatch(self):
         sha = self.publish_fixture(tamper=True)

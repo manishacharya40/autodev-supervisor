@@ -153,7 +153,32 @@ def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
         service = json.loads((config.parent / "service.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         service = None
-    return {"observed_at": datetime.now(UTC).isoformat(), "projects": rows, "service": service,
+    now = datetime.now(UTC)
+    health = {}
+    for name, path, timeout in (
+        ("controller", config.parent / "controller-heartbeat.json", 12),
+        ("chatgpt_relay", root / "relay-heartbeat.json", 45),
+        ("receipt_worker", root / "receipt-heartbeat.json", 90),
+    ):
+        try:
+            record = json.loads(path.read_bytes())
+            age = (now - datetime.fromisoformat(record["observed_at"])).total_seconds()
+            health[name] = {**record, "stale": age > timeout}
+        except (OSError, ValueError, KeyError):
+            continue
+    runtime = None
+    try:
+        runtime = json.loads((config.parent / "runtime-identity.json").read_bytes())
+        module = Path(runtime["module"])
+        version = module.parents[1]
+        if version.parent.name == "versions":
+            pointer = version.parent.parent / "current.txt"
+            runtime["installed_release"] = pointer.read_text(encoding="ascii").strip()
+            runtime["outdated"] = runtime["installed_release"] != runtime["release"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return {"observed_at": now.isoformat(), "projects": rows, "service": service,
+            "runtime": runtime, "health": health,
             "resources": resource_policy(settings.get("resources", {}))}
 
 
@@ -311,8 +336,11 @@ def handler_for(config: Path):
                                opencode={"provider": body["provider"], "credential_profile": body["credential_profile"],
                                          "settings": {"opencode_executable": body["executable"]}})
                 if "plan" in body:
-                    StandingPlan(body["plan"])
+                    dynamic = body.get("allow_dynamic_readonly_corrections") is True
+                    StandingPlan(body["plan"], dynamic_corrections=dynamic)
                     project.update(approved_readonly_plan=body["plan"], publish_readonly=True)
+                    if dynamic:
+                        project["allow_dynamic_readonly_corrections"] = True
                 if body.get("publish_worker_answer") is True:
                     project["publish_worker_answer"] = True
                 if "code_policy" in body:

@@ -24,6 +24,8 @@ python installer\build.py --release 0.1.0-rc1 --output AutoDev-Setup.exe
 
 The candidate executable is unsigned. Native installation, update, rollback,
 and removal have separate Windows acceptance criteria below.
+The [reliability audit and AT-01–AT-30 register](reliability-acceptance.md)
+is the final acceptance checklist for autonomous recovery.
 
 ## Project setup and standing policy
 
@@ -38,6 +40,20 @@ verified receipt selects the next configured entry. A rejection can route to
 a later pre-approved correction. A withhold stops that project's plan and
 records the blocker. An approved plan cannot silently be replaced in an
 existing state database.
+
+New plans may include `acceptance_criteria` on each task. A project can opt
+into `allow_dynamic_readonly_corrections` before its standing policy is
+bound. This permits up to two authenticated corrective objectives per
+read-only task when there is no predefined rejection path. For code tasks,
+use predefined authorized correction entries. The optional project
+`required_source_paths` list checks named source files against Git's
+tracked tree before launch.
+
+The optional top-level `receipt_timeout_seconds` setting defaults to
+180 seconds. Overdue requests are flagged for reconciliation and the
+same receipt is still accepted. Ambiguous messages cannot be resent
+automatically. Verified pre-send blocks get three automatic retries,
+at cumulative backoff intervals of 5, 10 and 20 seconds.
 
 ```json
 [

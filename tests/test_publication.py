@@ -7,13 +7,29 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from autodev.publication import publish_readonly
+from autodev.publication import _normalize_json_whitespace, publish_readonly
 from autodev.routing import ReviewRouter
 from autodev.sandbox import sandbox_conversation
 from autodev.worker import WorkerTask
 
 
 class PublicationTests(unittest.TestCase):
+    def test_json_whitespace_fix_changes_no_values_and_preserves_other_paths(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            valid = b'{\r\n  "value": "  test  "  \r\n} \r\n\r\n'
+            invalid = b'{"bad": "something  \n"}   \n'
+            files = {"approved.json": valid, "other.json": valid, "invalid.json": invalid,
+                     "README.md": b"Keep the Markdown hard break.  \n"}
+            for name, content in files.items():
+                (root / name).write_bytes(content)
+            _normalize_json_whitespace(root, ["approved.json", "invalid.json", "README.md"])
+            fixed = (root / "approved.json").read_bytes()
+            self.assertEqual(fixed, b'{\r\n  "value": "  test  "\r\n}\r\n')
+            self.assertEqual(json.loads(fixed), json.loads(valid))
+            for name in files.keys() - {"approved.json"}:
+                self.assertEqual((root / name).read_bytes(), files[name])
+
     def test_push_recovers_before_enqueue_and_subsequent_evidence_preserves_checkout(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -98,6 +114,13 @@ class PublicationTests(unittest.TestCase):
             command = ((sys.executable, "-c", "from pathlib import Path; assert 'approved' in Path('README.md').read_text()"),)
             with self.assertRaisesRegex(ValueError, "unapproved"):
                 publish_readonly(*fourth, "exchange", router, PublishedRef(), approved_paths=("other.txt",))
+            (checkout / "README.md").write_text("approved update \n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "staged whitespace check"):
+                publish_readonly(*fourth, "exchange", router, PublishedRef(),
+                                 approved_paths=("README.md",), checks=command)
+            self.assertEqual((checkout / "README.md").read_text(encoding="utf-8"), "approved update \n")
+            self.assertFalse((fourth[1] / "checks.json").exists())
+            (checkout / "README.md").write_text("approved update\n", encoding="utf-8")
             code_review = publish_readonly(*fourth, "exchange", router, PublishedRef(),
                                            approved_paths=("README.md",), checks=command)
             self.assertEqual(git(remote, "show", f"{code_review.evidence_commit}:README.md"), "approved update")
@@ -107,5 +130,6 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(git(checkout, "status", "--porcelain"), "")
             self.assertIn("locally approved checks",
                           git(remote, "show", f"{code_review.evidence_commit}:exchange/tasks/JOB-4/test_results.md"))
+            self.assertEqual(json.loads((fourth[1] / "checks.json").read_text())["results"][0]["exit_code"], 0)
             self.assertEqual(publish_readonly(*fourth, "exchange", router, PublishedRef(),
                                              approved_paths=("README.md",), checks=command), code_review)

@@ -6,11 +6,14 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import sqlite3
+import sys
 from threading import Event, Thread
+import time
 import webbrowser
 
 from .dashboard import handler_for
-from .model_failover import atomic_write_json
+from .model_failover import atomic_write_json, utc_now
 from .pilot import Pilot
 from .routing import desktop_lock
 
@@ -19,6 +22,15 @@ def run(data: Path, *, open_browser: bool = True) -> int:
     data.mkdir(parents=True, exist_ok=True)
     config = data / "projects.json"
     with desktop_lock(data / "application.lock"):
+        source = Path(__file__).resolve()
+        release = source.parents[1]
+        try:
+            identity = json.loads((release / "release.json").read_bytes())
+        except (OSError, ValueError):
+            identity = {"release": "source checkout or unversioned install", "commit": None}
+        atomic_write_json(data / "runtime-identity.json", {**identity, "pid": os.getpid(),
+                          "executable": str(Path(sys.executable).resolve()), "module": str(source),
+                          "started_at": utc_now()})
         if not config.exists():
             atomic_write_json(config, {"state": "runtime", "projects": []})
         status = data / "service.json"
@@ -28,6 +40,8 @@ def run(data: Path, *, open_browser: bool = True) -> int:
             worker = None
             worker_stop = None
             loaded = None
+            restarts = 0
+            next_retry = None
             try:
                 while not stop.is_set():
                     try:
@@ -38,6 +52,8 @@ def run(data: Path, *, open_browser: bool = True) -> int:
                                 worker.join()
                                 worker = None
                             loaded = raw
+                            restarts = 0
+                            next_retry = None
                             projects = json.loads(raw)["projects"]
                             if not projects:
                                 atomic_write_json(status, {"state": "setup_required"})
@@ -46,6 +62,23 @@ def run(data: Path, *, open_browser: bool = True) -> int:
                                 worker = Thread(target=_supervise_projects, args=(config, worker_stop, status),
                                                 name="autodev-supervisor")
                                 worker.start()
+                        elif worker is not None and not worker.is_alive():
+                            prior = json.loads(status.read_bytes())
+                            if prior["state"] != "blocked" or prior.get("retryable"):
+                                if restarts >= 3:
+                                    atomic_write_json(status, {"state": "blocked", "reason": "Supervisor retry limit reached"})
+                                elif next_retry is None:
+                                    next_retry = time.monotonic() + 2 ** (restarts + 1)
+                                    atomic_write_json(status, {"state": "retry_wait", "reason": "Supervisor worker exited",
+                                                               "retry_at": time.time() + 2 ** (restarts + 1)})
+                                elif time.monotonic() >= next_retry:
+                                    restarts += 1
+                                    next_retry = None
+                                    worker_stop = Event()
+                                    worker = Thread(target=_supervise_projects, args=(config, worker_stop, status),
+                                                    name="autodev-supervisor")
+                                    worker.start()
+                        atomic_write_json(data / "controller-heartbeat.json", {"observed_at": utc_now()})
                     except (OSError, ValueError, KeyError) as exc:
                         atomic_write_json(status, {"state": "blocked", "reason": str(exc)})
                     stop.wait(2)
@@ -92,6 +125,9 @@ def _supervise_projects(config: Path, stop: Event, status: Path) -> None:
         pilot.register()
         atomic_write_json(status, {"state": "running"})
         pilot.serve(stop=stop, max_workers=pilot.resources["max_workers"])
+    except sqlite3.OperationalError as exc:
+        busy = getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        atomic_write_json(status, {"state": "blocked", "reason": str(exc), "retryable": busy})
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         atomic_write_json(status, {"state": "blocked", "reason": str(exc)})
 
