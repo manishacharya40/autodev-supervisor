@@ -26,3 +26,13 @@ a { color:#afc8fc; overflow-wrap:anywhere; }
 .empty { padding:24px; }
 @media(max-width:850px) { .project { grid-template-columns:1fr 1fr; } }
 @media(max-width:520px) { main { padding:24px 14px; } .heading { display:block; } #updated { text-align:left; margin-top:10px; } .project { grid-template-columns:1fr; gap:12px; } }
+.controls { display:flex; flex-wrap:wrap; gap:7px; }
+.controls[hidden] { display:none; }
+.controls button { color:#edf2f5; background:#263447; border:1px solid #3f5270; padding:6px 10px; border-radius:5px; cursor:pointer; font:inherit; font-size:.83rem; }
+.controls button:hover { background:#33465e; }
+.controls button:focus-visible { outline:2px solid #a9e5cd; }
+.controls button:disabled { opacity:.55; cursor:wait; }
+.project .controls { margin-top:9px; }
+#control-status { min-height:1.3em; margin:8px 0; font-size:.88rem; }
+.canvas { margin-top:12px; border-left:2px solid #59768d; padding-left:12px; }
+.canvas h3 { font-size:.92rem; margin:0; }

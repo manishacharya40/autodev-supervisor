@@ -7,8 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sqlite3
+import secrets
 
-from .routing import TASK, conversation_identity
+from .canvas import conversation_status
+from .routing import CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, conversation_identity
 
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -68,7 +70,7 @@ def _read_reviews(database: Path) -> dict:
             """, (key,)).fetchone()
             result[key] = {
                 "repository": project["repository"], "conversation_url": project["conversation_url"],
-                "generation": project["generation"], "paused": bool(project["paused"]),
+                "generation": project["generation"], "mode": ProjectMode(project["paused"]).name.lower(),
                 "review": dict(latest) if latest else None,
                 "reviewed": totals["reviewed"], "pending": totals["pending"],
                 "handover": dict(handover) if handover else None, "activity": activity,
@@ -76,7 +78,7 @@ def _read_reviews(database: Path) -> dict:
         return result
 
 
-def snapshot(config: Path) -> dict:
+def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
     config = config.resolve()
     settings = json.loads(config.read_text(encoding="utf-8-sig"))
     root = (config.parent / settings["state"]).resolve()
@@ -91,18 +93,27 @@ def snapshot(config: Path) -> dict:
         actual = reviews.get(key)
         conversation = actual["conversation_url"] if actual else project["conversation_url"]
         conversation_identity(conversation)
+        canvas = None
+        if include_canvas and project.get("canvas"):
+            try:
+                canvas = conversation_status(project["canvas"])
+            except (ValueError, KeyError, TypeError):
+                canvas = {"available": False, "reason": "Canvas binding needs correction"}
         rows.append({
             "id": key, "name": project["name"],
             "repository": actual["repository"] if actual else project["repository"],
             "branch": project["branch"], "conversation_url": conversation,
             "registered": actual is not None,
             "supervisor": actual,
-            "worker": _latest_worker(root, key),
+            "worker": _latest_worker(root, key), "canvas": canvas,
         })
     return {"observed_at": datetime.now(UTC).isoformat(), "projects": rows}
 
 
 def handler_for(config: Path):
+    action_token = secrets.token_urlsafe(32)
+    control_paths = {f"/api/control/{action}": action for action in CONTROL_TRANSITIONS}
+
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
@@ -110,7 +121,7 @@ def handler_for(config: Path):
                 return
             if self.path == "/api/status":
                 try:
-                    payload = json.dumps(snapshot(config)).encode()
+                    payload = json.dumps({**snapshot(config), "control_token": action_token}).encode()
                 except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                     self._send(503, "application/json", b'{"error":"Local project state is unavailable."}')
                     return
@@ -120,6 +131,46 @@ def handler_for(config: Path):
                 self._send(200, mime, (Path(__file__).parent / "ui" / name).read_bytes())
             else:
                 self.send_error(404)
+
+        def do_POST(self):
+            authority = f"127.0.0.1:{self.server.server_port}"
+            token = self.headers.get("X-AutoDev-Control", "")
+            if (self.headers.get("Host") != authority
+                    or self.headers.get("Origin") != f"http://{authority}"
+                    or not secrets.compare_digest(token.encode("utf-8"), action_token.encode("ascii"))):
+                self.send_error(403)
+                return
+            action = control_paths.get(self.path)
+            if action is None:
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= 512:
+                    raise ValueError("Invalid request")
+                body = json.loads(self.rfile.read(length))
+                if type(body) is not dict or set(body) != {"project"}:
+                    raise ValueError("Expected a project selector")
+                selected = body["project"]
+                if selected is not None and (type(selected) is not str or not TASK.fullmatch(selected)):
+                    raise ValueError("Invalid project identifier")
+                settings = json.loads(config.read_text(encoding="utf-8-sig"))
+                root = (config.parent / settings["state"]).resolve()
+                projects = snapshot(config, include_canvas=False)["projects"]
+                scopes = [p["id"] for p in projects if p["registered"]
+                          and (selected is None or p["id"] == selected)]
+                if selected is not None and not scopes:
+                    self._send(404, "application/json", b'{"error":"Project is not registered."}')
+                    return
+                if scopes:
+                    ReviewRouter(root / "reviews.sqlite3").control(action, scopes)
+            except (OSError, sqlite3.Error):
+                self._send(409, "application/json", b'{"error":"Control is busy. Try again after the current submission."}')
+                return
+            except (ValueError, TypeError, KeyError):
+                self._send(400, "application/json", b'{"error":"Project control request is invalid."}')
+                return
+            self._send(200, "application/json", json.dumps({"projects": scopes}).encode())
 
         def _send(self, status, mime, body):
             self.send_response(status)

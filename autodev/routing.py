@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 import os
 from pathlib import Path
 import re
@@ -16,6 +16,20 @@ CONVERSATION = re.compile(r"https://chatgpt\.com(?P<project>/g/g-p-[A-Za-z0-9-]+
 REPOSITORY = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+class ProjectMode(IntEnum):
+    RUNNING = 0
+    PAUSED = 1
+    STOPPED = 2
+
+
+CONTROL_TRANSITIONS = {
+    "start": (ProjectMode.STOPPED, ProjectMode.RUNNING),
+    "pause": (ProjectMode.RUNNING, ProjectMode.PAUSED),
+    "resume": (ProjectMode.PAUSED, ProjectMode.RUNNING),
+    "stop": (None, ProjectMode.STOPPED),
+}
 
 
 class Delivery(StrEnum):
@@ -100,6 +114,10 @@ CREATE TABLE IF NOT EXISTS projects (
     receipt_source TEXT NOT NULL,
     generation INTEGER NOT NULL DEFAULT 1,
     paused INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS stop_requests (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+    generation INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS reviews (
     sequence INTEGER PRIMARY KEY,
@@ -198,10 +216,34 @@ class ReviewRouter:
             return review
 
     def set_paused(self, project_id: str, paused: bool) -> None:
+        self.control("pause" if paused else "resume", [project_id])
+
+    def control(self, action: str, project_ids: list[str]) -> None:
+        if action not in CONTROL_TRANSITIONS or len(set(project_ids)) != len(project_ids):
+            raise ValueError("Invalid project control")
+        required, target = CONTROL_TRANSITIONS[action]
         with desktop_lock(self.lock_path), self.transaction() as db:
-            result = db.execute("UPDATE projects SET paused=? WHERE project_id=?", (paused, project_id))
-            if result.rowcount != 1:
-                raise ValueError("Unknown project")
+            for project_id in project_ids:
+                row = db.execute("SELECT paused FROM projects WHERE project_id=?", (project_id,)).fetchone()
+                if row is None:
+                    raise ValueError("Unknown project")
+                if required is None or row["paused"] == required:
+                    db.execute("UPDATE projects SET paused=? WHERE project_id=?", (target, project_id))
+                    if target == ProjectMode.STOPPED and row["paused"] != target:
+                        db.execute("""
+                            INSERT INTO stop_requests(project_id,generation) VALUES (?,1)
+                            ON CONFLICT(project_id) DO UPDATE SET generation=generation+1
+                        """, (project_id,))
+
+    def stop_generation(self, project_id: str) -> int:
+        with closing(sqlite3.connect(self.database, timeout=3)) as db:
+            row = db.execute("SELECT generation FROM stop_requests WHERE project_id=?", (project_id,)).fetchone()
+        return row[0] if row else 0
+
+    def project_mode(self, project_id: str) -> ProjectMode:
+        with closing(sqlite3.connect(self.database, timeout=3)) as db:
+            row = db.execute("SELECT paused FROM projects WHERE project_id=?", (project_id,)).fetchone()
+        return ProjectMode(row[0]) if row is not None else ProjectMode.STOPPED
 
     def pump_one(self, transport: ReviewTransport) -> Review | None:
         with desktop_lock(self.lock_path):

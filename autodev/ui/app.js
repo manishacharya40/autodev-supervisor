@@ -1,6 +1,11 @@
 const board = document.querySelector("#board");
 const count = document.querySelector("#count");
 const updated = document.querySelector("#updated");
+const globalControls = document.querySelector("#global-controls");
+const controlStatus = document.querySelector("#control-status");
+let controlToken = "";
+let actionPending = false;
+let refreshPending = false;
 
 const supervisorLabels = {
   queued: ["Waiting for review", "wait"], sending: ["Submitting review", "wait"],
@@ -25,6 +30,39 @@ function date(value) {
   const time = new Date(value);
   return Number.isNaN(time.valueOf()) ? "Unknown time" : time.toLocaleString();
 }
+function renderControls(target, labels, project = null) {
+  target.replaceChildren();
+  for (const [action, label] of labels) {
+    const button = node("button", label);
+    button.type = "button";
+    button.dataset.action = action;
+    button.dataset.project = project ?? "";
+    button.disabled = actionPending;
+    button.addEventListener("click", () => control(action, project));
+    target.append(button);
+  }
+}
+async function control(action, project) {
+  if (actionPending || !controlToken) return;
+  actionPending = true;
+  for (const button of document.querySelectorAll("button[data-action]")) button.disabled = true;
+  controlStatus.textContent = "Applying project control…";
+  try {
+    const response = await fetch(`/api/control/${action}`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-AutoDev-Control": controlToken},
+      body: JSON.stringify({project})
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error ?? "Control request failed.");
+    controlStatus.textContent = data.projects.length ? "Project control saved." : "No registered projects.";
+  } catch (error) {
+    controlStatus.textContent = error.message;
+  } finally {
+    actionPending = false;
+    await refresh();
+  }
+}
 function renderProject(project, open) {
   const item = node("article", null, "project");
   const info = node("div");
@@ -37,7 +75,8 @@ function renderProject(project, open) {
   const awaitingHandover = handover && handover.activated_at === null;
   const supervisorState = !project.registered ? ["Setup needed", "wait"]
     : awaitingHandover ? ["Handing over", "wait"]
-    : state.paused ? ["Paused", "wait"]
+    : state.mode === "stopped" ? ["Stopped", "wait"]
+    : state.mode === "paused" ? ["Paused", "wait"]
     : (supervisorLabels[review?.state] ?? ["No review recorded", ""]);
   supervisor.append(badge(supervisorState));
   if (review?.task_id) supervisor.append(node("p", review.task_id, "meta"));
@@ -57,6 +96,14 @@ function renderProject(project, open) {
   totals.append(node("span", "Reviews", "label"), node("p", state ? `${state.reviewed} reviewed` : "No records"),
                 node("p", state ? `${state.pending} pending` : "", "meta"));
 
+  if (state) {
+    const actions = node("div", null, "controls");
+    const available = state.mode === "stopped" ? [["start", "Start"]]
+      : [[state.mode === "paused" ? "resume" : "pause", state.mode === "paused" ? "Resume" : "Pause"],
+         ["stop", "Stop"]];
+    renderControls(actions, available, project.id);
+    totals.append(actions);
+  }
   const details = node("details", null, "details");
   details.dataset.project = project.id;
   details.open = open.has(project.id);
@@ -73,6 +120,20 @@ function renderProject(project, open) {
   if (review?.evidence_commit) details.append(node("p", `Evidence commit: ${review.evidence_commit}`, "meta"));
   if (review?.receipt_id) details.append(node("p", `Receipt ID: ${review.receipt_id}`, "meta"));
   if (checkpoint?.reason) details.append(node("p", `Worker checkpoint: ${checkpoint.reason}`, "meta"));
+  const canvas = project.canvas;
+  if (canvas) {
+    const panel = node("section", null, "canvas");
+    panel.append(node("h3", "OpenHands worker session"));
+    panel.append(node("p", canvas.available ? canvas.execution_status : canvas.reason, "meta"));
+    if (canvas.url) {
+      const workerLink = node("a", "Open Agent Canvas");
+      workerLink.href = canvas.url;
+      workerLink.target = "_blank";
+      workerLink.rel = "noopener noreferrer";
+      panel.append(workerLink);
+    }
+    details.append(panel);
+  }
   const events = state?.activity ?? [];
   if (events.length) {
     const list = node("ul");
@@ -89,19 +150,33 @@ function renderProject(project, open) {
 }
 
 async function refresh() {
+  if (refreshPending) return;
+  refreshPending = true;
   try {
     const response = await fetch("/api/status", {cache:"no-store"});
     if (!response.ok) throw new Error("Status unavailable");
     const state = await response.json();
+    const selected = document.activeElement?.dataset;
     const open = new Set([...board.querySelectorAll("details[open]")].map(item => item.dataset.project));
+    controlToken = state.control_token;
+    globalControls.hidden = !state.projects.some(project => project.registered);
+    if (!globalControls.hidden) renderControls(globalControls, [
+      ["start", "Start all"], ["pause", "Pause all"], ["resume", "Resume all"], ["stop", "Stop all"]
+    ]);
     count.textContent = `${state.projects.length} ${state.projects.length === 1 ? "project" : "projects"}`;
     updated.textContent = `Updated ${date(state.observed_at)}`;
     board.replaceChildren(...state.projects.map(project => renderProject(project, open)));
     if (!state.projects.length) board.append(node("p", "No projects are configured.", "empty"));
+    if (selected?.action) {
+      const same = [...document.querySelectorAll("button[data-action]")].find(button =>
+        button.dataset.action === selected.action && button.dataset.project === selected.project);
+      same?.focus();
+    }
   } catch {
     updated.textContent = "Live state unavailable. Showing the last successful update.";
   } finally {
-    setTimeout(refresh, 5000);
+    refreshPending = false;
   }
 }
 refresh();
+setInterval(refresh, 5000);

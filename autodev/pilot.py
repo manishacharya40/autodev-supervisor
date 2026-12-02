@@ -105,7 +105,9 @@ class Pilot:
                                     config["credential_profile"], config["settings"])
             batch.append((task, models))
         with desktop_lock(self.root / "worker-batch.lock"):
-            results = WorkerRunner(self.root / "workers").run_batch(batch, max_workers=max_workers)
+            runner = WorkerRunner(self.root / "workers", mode=self.router.project_mode,
+                                  stop_generation=self.router.stop_generation)
+            results = runner.run_batch(batch, max_workers=max_workers)
         return skipped + [{"project": r.task.project_id, "task": r.task.task_id, "status": r.status,
                            "model": r.model, "reason": r.reason, "retry_at": r.retry_at} for r in results]
 
@@ -116,7 +118,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("init", "status", "submit-one", "poll"):
         commands.add_parser(action)
-    for action in ("pause", "resume", "inspect-chat"):
+    for action in ("start", "pause", "resume", "stop", "inspect-chat"):
         commands.add_parser(action).add_argument("project")
     commands.add_parser("retry-blocked").add_argument("request")
     queue = commands.add_parser("queue")
@@ -132,8 +134,8 @@ def main() -> int:
         "init": lambda: pilot.register(),
         "status": lambda: pilot.router.status(),
         "queue": lambda: pilot.queue(args.project, args.task, args.commit),
-        "pause": lambda: pilot.router.set_paused(args.project, True),
-        "resume": lambda: pilot.router.set_paused(args.project, False),
+        **{action: lambda action=action: pilot.router.control(action, [args.project])
+           for action in ("start", "pause", "resume", "stop")},
         "inspect-chat": lambda: pilot.desktop.inspect(pilot.projects[args.project]["conversation_url"]),
         "submit-one": lambda: (r.request_id if (r := pilot.router.pump_one(pilot.desktop)) else None),
         "poll": lambda: pilot.poll(),

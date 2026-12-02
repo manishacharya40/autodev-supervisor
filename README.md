@@ -68,7 +68,7 @@ send, and a handover with a stale response. Require three correctly routed live
 reviews before enabling dispatch.
 
 The build includes a candidate native Windows adapter, a constrained OpenCode
-launcher, and a terminal operator interface. The actual ChatGPT desktop and
+launcher, and a terminal and dashboard operator interfaces. The actual ChatGPT desktop and
 real OpenCode providers still need acceptance. A dashboard, installer,
 release updater, and autonomous publication and next-task assignment are
 outside this pilot build.
@@ -152,18 +152,44 @@ The pilot does not commit or push worker changes. This is not an OS security
 sandbox. Use Ctrl+C to stop the review loop. Pausing a project prevents new
 review submissions and excludes it from newly prepared worker batches.
 
-## Read-only control-center preview
+## Local control center
 
-With a pilot config, run `python -m autodev.dashboard --config pilot.local.json`
-from the AutoDev directory. Open `http://127.0.0.1:8787`. It shows every
+Run `python -m autodev.dashboard --config pilot.local.json` from the AutoDev
+directory and open `http://127.0.0.1:8787`. The dashboard shows every
 configured project, separate worker and supervisor states, review counts,
-provider waits, and recent review activity from local checkpoints. A
-checkpoint shows when a worker state was recorded. Process liveness and
-GitHub connectivity are not inferred from the checkpoint. The page
-does not start, pause, or change any process or send any message.
+provider waits, and recent review activity from checkpoints. A worker
+checkpoint reports a recorded state, with no claim of live process status.
 
-The next UI increment adds authenticated project controls and a project
-details worker panel using OpenHands Agent Canvas. Keep GitHub connectivity,
-test results, task duration, roadmap progress, model switching, outstanding
-defects, verified handovers, and global controls in the acceptance checklist.
-Give those fields real data sources before showing them.
+Register the sandbox projects with the pilot's `init` command. Project and
+global Start, Pause, Resume, and Stop controls change the stored scheduling
+mode. Pause allows an active worker to finish and blocks new work. Stop
+blocks scheduling and requests termination of an owned pilot worker.
+Starting again does not clear interrupted checkpoints. Global Resume leaves
+stopped projects stopped. Run the review watcher or worker batch separately.
+The dashboard controls do not change a Canvas-managed process.
+
+### Connect an OpenHands worker session
+
+Add a `canvas` object to the configured pilot project. Set the Agent Server
+API origin, Canvas frontend origin, and the conversation's UUID. For example:
+
+```json
+{
+  "server": "http://127.0.0.1:8001",
+  "frontend": "http://127.0.0.1:8000",
+  "conversation_id": "00000000-0000-0000-0000-000000000001",
+  "session_key_env": "AUTODEV_CANVAS_SANDBOX_ONE"
+}
+```
+
+Use actual local origins and a conversation scoped to that sandbox project.
+If configured, provide the API key in the named process environment
+variable. The dashboard sends it only to the loopback Agent Server,
+does not follow redirects, and does not expose it in the browser.
+Project Details shows the verified execution status and links to the worker
+session in Canvas. A Canvas outage does not stop the AutoDev review queue.
+
+Still pending are embedded Canvas worker views, GitHub health and test
+telemetry, roadmap and defect tracking, and the Change Supervisor form.
+Keep these in the three-project acceptance checklist and add verified data
+sources before showing those fields.

@@ -1,13 +1,17 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
 from autodev.model_failover import ProviderUnavailable
+from autodev.routing import ReviewRouter
+from autodev.sandbox import sandbox_conversation
 from autodev.worker import WorkerRunner, WorkerTask
 
 
@@ -18,6 +22,9 @@ model = sys.argv[sys.argv.index("--model") + 1]
 assert config["model"] == config["small_model"] == model
 assert config["permission"]["*"] == "deny"
 started = time.time()
+if "wait-for-stop" in sys.argv[-1]:
+    Path("started").write_text("working")
+    time.sleep(10)
 if "failover" in sys.argv[-1] and model == "fixture/first":
     Path("partial.txt").write_text("saved fragment")
     print(json.dumps({"type":"error","error":{"name":"InsufficientQuotaError","message":"out of credits"}}))
@@ -79,3 +86,25 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.runner.execute(task, models).status, "provider_wait")
         models.select.assert_not_called()
         self.assertFalse((self.root / "state/waiting/TASK-1/stdout.log").exists())
+
+
+    def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):
+        task, models = self.setup_task("stoppable", "wait-for-stop")
+        router = ReviewRouter(self.root / "runtime/reviews.sqlite3")
+        router.register(task.project_id, task.project_id, task.repository,
+                        sandbox_conversation(1, "test"), "fixture")
+        runner = WorkerRunner(self.root / "state", timeout=8, mode=router.project_mode,
+                              stop_generation=router.stop_generation)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            work = pool.submit(runner.execute, task, models)
+            deadline = time.monotonic() + 5
+            while not (task.checkout / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue((task.checkout / "started").exists())
+            router.control("stop", [task.project_id])
+            router.control("start", [task.project_id])
+            result = work.result(timeout=5)
+        self.assertEqual(result.status, "interrupted")
+        self.assertEqual(result.reason, "operator_stop_needs_reconciliation")
+        with self.assertRaisesRegex(ValueError, "crash reconciliation"):
+            runner.execute(task, models)

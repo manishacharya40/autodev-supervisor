@@ -1,5 +1,6 @@
 """Bounded OpenCode worker execution in explicitly configured pilot checkouts."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -13,7 +14,7 @@ from urllib.parse import urlsplit
 
 from . import model_failover as upstream
 from .opencode_models import OpenCodeModels
-from .routing import REPOSITORY, TASK, desktop_lock
+from .routing import ProjectMode, REPOSITORY, TASK, desktop_lock
 
 
 @dataclass(frozen=True)
@@ -67,13 +68,21 @@ def _check_checkout(task: WorkerTask, state: Path) -> Path:
     return path
 
 
+class OperatorStopped(Exception):
+    pass
+
+
 class WorkerRunner:
-    def __init__(self, state_dir: Path, *, timeout: int = 1800, model_attempts: int = 3) -> None:
+    def __init__(self, state_dir: Path, *, timeout: int = 1800, model_attempts: int = 3,
+                 mode: Callable[[str], ProjectMode] = lambda _project: ProjectMode.RUNNING,
+                 stop_generation: Callable[[str], int] = lambda _project: 0) -> None:
         if not 1 <= timeout <= 86400 or not 1 <= model_attempts <= 10:
             raise ValueError("Worker timeout or model attempts is out of range")
         self.state_dir = state_dir.resolve()
         self.timeout = timeout
         self.model_attempts = model_attempts
+        self.mode = mode
+        self.stop_generation = stop_generation
 
     def execute(self, task: WorkerTask, models: OpenCodeModels) -> WorkerResult:
         if not TASK.fullmatch(task.project_id) or not TASK.fullmatch(task.task_id):
@@ -124,9 +133,16 @@ class WorkerRunner:
             except upstream.ModelDiscoveryError:
                 return save("provider_wait", None, "model_discovery_failed", time.time() + 60)
             model_id = model.qualified_id
+            if self.mode(task.project_id) != ProjectMode.RUNNING:
+                return WorkerResult(task, "blocked", None, "project_not_running")
+            generation = self.stop_generation(task.project_id)
+            if self.mode(task.project_id) != ProjectMode.RUNNING:
+                return WorkerResult(task, "blocked", None, "project_not_running")
             save("running", model_id)
             try:
-                exit_code, failure = self._run(task, models, path, folder, model_id, bool(tried or old))
+                exit_code, failure = self._run(task, models, path, folder, model_id, bool(tried or old), generation)
+            except OperatorStopped:
+                return save("interrupted", model_id, "operator_stop_needs_reconciliation")
             except subprocess.TimeoutExpired:
                 return save("interrupted", model_id, "worker_timeout_needs_reconciliation")
             except OSError:
@@ -139,7 +155,7 @@ class WorkerRunner:
         return save("provider_wait", model_id, "model_switch_limit", time.time() + 60)
 
     def _run(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
-             model: str, resumed: bool):
+             model: str, resumed: bool, generation: int):
         # Permission configuration helps constrain OpenCode. The pilot is scoped
         # to operator-approved sandbox worktrees; this is not an OS sandbox.
         local_settings = {
@@ -154,15 +170,38 @@ class WorkerRunner:
             command[-1] += "\nContinue from the existing worktree. Preserve partial changes and avoid repeating completed work."
         with (folder / "stdout.log").open("a+b") as stdout, (folder / "stderr.log").open("a+b") as stderr:
             offsets = (stdout.tell(), stderr.tell())
-            result = subprocess.run(command, cwd=path, env=env, stdout=stdout, stderr=stderr, timeout=self.timeout)
+            deadline = time.monotonic() + self.timeout
+            with subprocess.Popen(command, cwd=path, env=env, stdout=stdout, stderr=stderr) as process:
+                try:
+                    while process.poll() is None:
+                        if (self.mode(task.project_id) == ProjectMode.STOPPED
+                                or self.stop_generation(task.project_id) != generation):
+                            raise OperatorStopped
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, self.timeout)
+                        try:
+                            process.wait(timeout=min(0.4, remaining))
+                        except subprocess.TimeoutExpired:
+                            continue
+                except BaseException:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                    raise
+                exit_code = process.returncode
             scanner = upstream.ProviderErrorScanner()
             for name, stream, offset in zip(("stdout", "stderr"), (stdout, stderr), offsets):
                 stream.seek(offset)
                 for chunk in iter(lambda: stream.read(65536), b""):
                     failure = scanner.feed(name, chunk)
                     if failure is not None:
-                        return result.returncode, failure
-            return result.returncode, scanner.finish()
+                        return exit_code, failure
+            return exit_code, scanner.finish()
 
     def run_batch(self, tasks: Iterable[tuple[WorkerTask, OpenCodeModels]],
                   *, max_workers: int) -> list[WorkerResult]:

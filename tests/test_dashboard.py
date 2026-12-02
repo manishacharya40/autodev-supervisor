@@ -75,3 +75,33 @@ class DashboardTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_http_control_checks_origin_and_persists_only_configured_projects(self):
+        router = ReviewRouter(self.root / "runtime/reviews.sqlite3")
+        for row in self.projects:
+            router.register(row["id"], row["name"], row["repository"], row["conversation_url"], "fixture")
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.config)) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as client:
+                    client.request("GET", "/api/status")
+                    current = json.loads(client.getresponse().read())
+                    headers = {"Origin": "https://example.invalid", "Content-Type": "application/json",
+                               "X-AutoDev-Control": current["control_token"]}
+                    client.request("POST", "/api/control/stop", '{"project":"sample-1"}', headers)
+                    denied = client.getresponse()
+                    self.assertEqual(denied.status, 403)
+                    denied.read()
+                    headers["Origin"] = f"http://127.0.0.1:{server.server_port}"
+                    for action, project in (("stop", "sample-1"), ("pause", "sample-2"), ("resume", None)):
+                        client.request("POST", f"/api/control/{action}", json.dumps({"project": project}), headers)
+                        result = client.getresponse()
+                        self.assertEqual(result.status, 200)
+                        result.read()
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual([row["supervisor"]["mode"] for row in snapshot(self.config)["projects"]],
+                         ["stopped", "running", "running"])
+        self.assertEqual(router.stop_generation("sample-1"), 1)
