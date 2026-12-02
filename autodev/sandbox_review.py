@@ -96,7 +96,19 @@ def find_opencode(fixture: dict) -> Path:
 
 def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
                router: ReviewRouter, github: GitHubReader):
-    settings = {"opencode_executable": str(find_opencode(fixture))}
+    profile = root / "opencode"
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith("OPENCODE_")}
+    environment.update({
+        "XDG_CONFIG_HOME": str(profile / "config"),
+        "XDG_DATA_HOME": str(profile / "data"),
+        "XDG_CACHE_HOME": str(profile / "cache"),
+        "XDG_STATE_HOME": str(profile / "state"),
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    })
+    settings = {"opencode_executable": str(find_opencode(fixture)), "opencode_environment": environment,
+                "opencode_diagnostics": True, "model_denylist": fixture.get("exclude_test_models", [])}
     models = OpenCodeModels(root / "model-health", "opencode", "sandbox-local", settings)
     task = WorkerTask(project, fixture["task"], checkout, fixture["repository"], fixture["branch"], fixture["objective"])
     runner = WorkerRunner(root / "workers", timeout=300, mode=router.project_mode,

@@ -24,6 +24,10 @@ assert config["permission"]["*"] == "deny"
 started = time.time()
 if "check-stdin-eof" in sys.argv[-1]:
     assert sys.stdin.read() == ""
+if "diagnostic-timeout" in sys.argv[-1]:
+    assert os.environ["XDG_CONFIG_HOME"] == "sandbox-profile"
+    print("service=session.prompt private-value-not-for-report", file=sys.stderr, flush=True)
+    time.sleep(10)
 if "wait-for-stop" in sys.argv[-1]:
     Path("started").write_text("working")
     time.sleep(10)
@@ -129,6 +133,16 @@ class WorkerTests(unittest.TestCase):
         models.select.assert_called_once()
         self.assertEqual([call.args for call in publisher.call_args_list], [(task, folder), (task, folder)])
         self.assertEqual(len((folder / "stdout.log").read_text().splitlines()), 1)
+
+    def test_timeout_keeps_a_sanitized_startup_stage(self):
+        import os
+        task, models = self.setup_task("diagnostics", "diagnostic-timeout")
+        models.settings["opencode_environment"] = {**os.environ, "XDG_CONFIG_HOME": "sandbox-profile"}
+        result = WorkerRunner(self.root / "state", timeout=1).execute(task, models)
+        self.assertEqual(result.status, "interrupted")
+        self.assertIn("Last startup stage: session.prompt", result.reason)
+        self.assertIn("Output bytes: 0.", result.reason)
+        self.assertNotIn("private-value-not-for-report", result.reason)
 
 
     def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):

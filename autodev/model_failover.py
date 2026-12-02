@@ -344,8 +344,9 @@ def _models_from_cache(config: dict[str, Any], identifiers: Iterable[str]) -> li
     return models
 
 
-def _run_command(command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ, NO_COLOR="1", FORCE_COLOR="0", TERM="dumb")
+def _run_command(command: list[str], timeout: int,
+                 environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ if environment is None else environment, NO_COLOR="1", FORCE_COLOR="0", TERM="dumb")
     return subprocess.run(
         command,
         capture_output=True,
@@ -353,6 +354,7 @@ def _run_command(command: list[str], timeout: int) -> subprocess.CompletedProces
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        stdin=subprocess.DEVNULL,
         env=env,
     )
 
@@ -370,7 +372,7 @@ def discover_models(config: dict[str, Any], *, refresh: bool = False) -> Discove
     commands.append(([executable, "models"], False))
     for command, is_refresh in commands:
         try:
-            completed = _run_command(command, timeout)
+            completed = _run_command(command, timeout, config.get("opencode_environment"))
         except (OSError, subprocess.TimeoutExpired) as exc:
             message = f"{' '.join(command)}: {type(exc).__name__}: {safe_message(exc)}"
             errors.append(message)

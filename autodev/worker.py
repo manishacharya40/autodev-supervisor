@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 from typing import Iterable
@@ -69,6 +70,10 @@ def _check_checkout(task: WorkerTask, state: Path) -> Path:
 
 
 class OperatorStopped(Exception):
+    pass
+
+
+class WorkerTimedOut(Exception):
     pass
 
 
@@ -185,6 +190,9 @@ class WorkerRunner:
             except OperatorStopped:
                 finish_runtime()
                 return save("interrupted", model_id, "operator_stop_needs_reconciliation")
+            except WorkerTimedOut as exc:
+                finish_runtime()
+                return save("interrupted", model_id, str(exc))
             except subprocess.TimeoutExpired:
                 finish_runtime()
                 return save("interrupted", model_id, "worker_timeout_needs_reconciliation")
@@ -210,9 +218,12 @@ class WorkerRunner:
             "permission": {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
                            "list": "allow", "edit": "allow", "external_directory": "deny"},
         }
-        env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
+        base_env = models.settings.get("opencode_environment", os.environ)
+        env = {**base_env, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
         command = [str(models.settings["opencode_executable"]), "run", "--dir", str(path),
                    "--model", model, "--format", "json", "--", task.objective]
+        if models.settings.get("opencode_diagnostics") is True:
+            command[1:1] = ["--print-logs", "--log-level", "INFO"]
         if resumed:
             command[-1] += "\nContinue from the existing worktree. Preserve partial changes and avoid repeating completed work."
         with (folder / "stdout.log").open("a+b") as stdout, (folder / "stderr.log").open("a+b") as stderr:
@@ -239,7 +250,7 @@ class WorkerRunner:
                             process.wait(timeout=min(0.4, remaining))
                         except subprocess.TimeoutExpired:
                             continue
-                except BaseException:
+                except BaseException as exc:
                     if process.poll() is None:
                         process.terminate()
                         try:
@@ -247,6 +258,17 @@ class WorkerRunner:
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait()
+                    if isinstance(exc, subprocess.TimeoutExpired):
+                        sizes = [max(0, os.fstat(stream.fileno()).st_size - offset)
+                                 for stream, offset in zip((stdout, stderr), offsets)]
+                        stderr.seek(offsets[1] + max(0, sizes[1] - 32768))
+                        stages = re.findall(rb"\bservice=(config|plugin|provider|session\.prompt|llm)(?=\s|$)",
+                                            stderr.read(), re.MULTILINE)
+                        stage = stages[-1].decode("ascii") if stages else "unknown"
+                        raise WorkerTimedOut(
+                            f"Worker timed out after {self.timeout}s. Model {model}. "
+                            f"Last startup stage: {stage}. Output bytes: {sizes[0]}. Diagnostic bytes: {sizes[1]}."
+                        ) from None
                     raise
                 exit_code = process.returncode
             scanner = upstream.ProviderErrorScanner()

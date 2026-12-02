@@ -58,6 +58,9 @@ class SandboxReviewTests(unittest.TestCase):
             result = run_worker(fixture, root, root / "checkout", "demo", router, github)
             self.assertIs(result, publish.return_value)
             self.assertEqual(models.call_args.args[1], "opencode")
+            self.assertTrue(models.call_args.args[3]["opencode_diagnostics"])
+            self.assertEqual(models.call_args.args[3]["opencode_environment"]["XDG_CONFIG_HOME"],
+                             str(root / "opencode" / "config"))
             self.assertEqual(publish.call_args.args[1:], (folder, "exchange", router, github))
 
     def test_finds_open_code_from_an_existing_installation_config(self):
