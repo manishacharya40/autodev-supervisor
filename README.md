@@ -258,8 +258,10 @@ verify free-model eligibility, the workflow stops with a diagnostic.
 An observed provider cooldown triggers up to three automatic retries at the
 recorded retry times. The sandbox keeps its checkpoint between launches.
 The Windows run of `AUTODEV-OPENCODE-004` detected the provider's free usage
-limit, retried twice, and scheduled its final retry. No evidence or receipt
-for that task was visible on GitHub at the time of verification.
+limit and completed all three scheduled retries. The provider refused every
+attempt and the launcher stopped with the task checkpoint retained. The
+printed retry time marks the earliest next probe and does not guarantee a
+provider quota reset. This run did not reach publication or review.
 
 In the Windows sandbox run, the operator confirmed the launcher sent the
 review. ChatGPT published GitHub comment `7336644726` for
