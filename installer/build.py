@@ -21,7 +21,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--makensis", default="makensis")
     args = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}", args.release):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}", args.release) or args.release.endswith("."):
         parser.error("invalid release identifier")
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -8,14 +8,16 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
+from urllib.request import ProxyHandler, build_opener
 import webbrowser
 
 from .dashboard import handler_for
 from .model_failover import atomic_write_json, utc_now
 from .pilot import Pilot
-from .routing import desktop_lock
+from .routing import ReviewRouter, desktop_lock
 
 
 def run(data: Path, *, open_browser: bool = True) -> int:
@@ -132,13 +134,44 @@ def _supervise_projects(config: Path, stop: Event, status: Path) -> None:
         atomic_write_json(status, {"state": "blocked", "reason": str(exc)})
 
 
+def startup_probe() -> None:
+    """Check the installed runtime, SQLite and dashboard using disposable state."""
+    with TemporaryDirectory(prefix="autodev-startup-") as directory:
+        data = Path(directory)
+        config = data / "projects.json"
+        atomic_write_json(config, {"state": "runtime", "projects": []})
+        with desktop_lock(data / "application.lock"):
+            router = ReviewRouter(data / "runtime" / "reviews.sqlite3")
+            if router.status():
+                raise RuntimeError("Startup test database did not begin empty")
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler_for(config)) as server:
+                listener = Thread(target=server.serve_forever, daemon=True)
+                listener.start()
+                try:
+                    address = f"http://127.0.0.1:{server.server_port}"
+                    local = build_opener(ProxyHandler({}))
+                    with local.open(address + "/api/status", timeout=3) as response:
+                        if json.load(response)["projects"] != []:
+                            raise RuntimeError("Startup test dashboard returned unexpected state")
+                    with local.open(address + "/", timeout=3) as response:
+                        if b"AutoDev Supervisor" not in response.read():
+                            raise RuntimeError("Startup test dashboard files are missing")
+                finally:
+                    server.shutdown()
+                    listener.join()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     default = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AutoDevSupervisor/data"
     parser.add_argument("--data", type=Path, default=default)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--startup-probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
+        if args.startup_probe:
+            startup_probe()
+            return 0
         return run(args.data.resolve(), open_browser=not args.no_browser)
     except (OSError, ValueError) as exc:
         print(f"AutoDev could not start. {exc}", flush=True)

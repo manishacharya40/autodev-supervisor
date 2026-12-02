@@ -11,9 +11,19 @@ conversation. The installation requires no new model subscription.
 
 The default installation is under `%LOCALAPPDATA%\AutoDevSupervisor`.
 Application versions live in `versions` and state lives separately in
-`data`. A new version becomes active on the next launch. The Start menu
-rollback command selects the previous version after AutoDev closes. Uninstall
-removes the installed application while retaining the project state.
+`data`. Before opening project data for a newly selected release, the launcher
+runs an isolated startup probe with a temporary SQLite database and a local
+dashboard. A failed probe restores the previous installed release when
+available, preserving project data and recording the rejected version in
+`failed-startup.txt`. The launcher refuses to change releases while AutoDev
+is running. The Start menu rollback command also selects the previous version
+after AutoDev closes. Uninstall removes the installed application while
+retaining project state.
+
+This probe covers the bundled interpreter, imports, SQLite and dashboard.
+Project-specific failures after startup still require separate diagnosis.
+The launcher uses Windows PowerShell under the machine's execution policy.
+Installed Windows execution of this update flow remains an acceptance check.
 
 The installer can be reproduced with NSIS and the pinned upstream Python
 runtime. The build verifies its SHA-256 against the expected digest.
