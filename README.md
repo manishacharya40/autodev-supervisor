@@ -242,5 +242,6 @@ review. ChatGPT published GitHub comment `7336644726` for
 `AUTODEV-SANDBOX-001`. Its verdict was `withhold`. GitHub readback confirmed
 that the pinned manifest contains eight entries and declares eight files.
 The ninth item in the commit is the manifest itself. The review prompt now
-states this convention. The Windows launcher's local receipt verification
-has yet to be confirmed from its output.
+states this convention. The operator confirmed that the Windows launcher
+printed `Verified GitHub receipt 7336644726`, completing one live
+evidence-to-ChatGPT-to-GitHub-to-AutoDev round trip.
