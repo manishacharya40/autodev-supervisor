@@ -129,9 +129,9 @@ or send a prompt. A `"blocked"` result means the application or the exact URL
 could not be verified. Display name matching cannot authorize a send.
 
 Queue an already-published task by its immutable evidence SHA. Watch starts
-the submission and receipt loop. Keep the native ChatGPT window in the
-foreground. The candidate adapter can select a different conversation only
-when the exact target URL is exposed by one visible native navigation link.
+the submission and receipt loop. Keep one native ChatGPT window visible.
+Changing conversations automatically still requires the native window in the
+foreground and a single visible navigation link with the exact target URL.
 It verifies the active document URL again before filling or sending. A
 verified pre-send block can be requeued explicitly.
 An uncertain send remains reserved and is only reconciled by its receipt.
@@ -214,5 +214,6 @@ A read-only inline Windows check matched one visible native conversation
 to its private browser URL after normalizing the address. This is evidence
 for one exact conversation on the code laptop. The packaged probe now uses
 the same visible-window approach. The packaged helper and live send path
-still require Windows acceptance. Sending still requires the exact active
-conversation in the foreground.
+still require Windows acceptance. The sender now verifies the exact visible
+conversation, editor, and Send control through UI Automation. It does not
+require foreground focus when the correct conversation is already selected.

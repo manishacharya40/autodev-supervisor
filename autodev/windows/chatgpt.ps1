@@ -15,22 +15,18 @@ public static class AutoDevWindow {
     $session = (Get-Process -Id $PID).SessionId
     $ids = @(Get-Process -Name 'ChatGPT', 'ChatGPTClassic', 'ChatGPT Classic' -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $session } | ForEach-Object { $_.Id })
-    $window = $null
-    if ($request.inspect) {
-        $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    function Get-ChatWindow {
         $windows = @($root.FindAll(
             [System.Windows.Automation.TreeScope]::Children,
             [System.Windows.Automation.Condition]::TrueCondition) |
             Where-Object { $_.Current.ProcessId -in $ids -and -not $_.Current.IsOffscreen })
-        if ($windows.Count -eq 1) { $window = $windows[0] }
-    } else {
-        $handle = [AutoDevWindow]::GetForegroundWindow()
-        if ($handle -ne [IntPtr]::Zero) {
-            $active = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
-            if ($active.Current.ProcessId -in $ids) { $window = $active }
-        }
+        if ($windows.Count -eq 1) { return $windows[0] }
     }
-    if (-not $window) { exit 4 }
+
+    $window = Get-ChatWindow
+    if (-not $window -or $window.Current.NativeWindowHandle -eq 0) { exit 4 }
+    $handle = [IntPtr]$window.Current.NativeWindowHandle
 
     $descendants = [System.Windows.Automation.TreeScope]::Descendants
     $typeProperty = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
@@ -58,11 +54,12 @@ public static class AutoDevWindow {
     if (-not $expectedRoute) { exit 4 }
 
     function Get-VerifiedDocument {
-        if (-not $request.inspect -and [AutoDevWindow]::GetForegroundWindow() -ne $handle) {
-            throw 'ChatGPT foreground window changed.'
+        $visibleWindow = Get-ChatWindow
+        if (-not $visibleWindow -or [IntPtr]$visibleWindow.Current.NativeWindowHandle -ne $handle) {
+            throw 'One matching native ChatGPT window must stay visible.'
         }
         $candidates = @(
-            foreach ($document in $window.FindAll($descendants, $documentCondition)) {
+            foreach ($document in $visibleWindow.FindAll($descendants, $documentCondition)) {
                 if ($document.Current.IsOffscreen) { continue }
                 $value = Get-Pattern $document $valuePattern
                 if ($value -and (Get-ChatRoute $value.Current.Value)) {
@@ -111,17 +108,21 @@ public static class AutoDevWindow {
     $editors = @($document.FindAll($descendants, $byId) |
         Where-Object { -not $_.Current.IsOffscreen -and $_.Current.IsEnabled })
     if ($editors.Count -ne 1) { exit 4 }
+    $editorId = $editors[0].GetRuntimeId() -join ':'
+    $documentId = $document.GetRuntimeId() -join ':'
+    if (-not $editorId -or -not $documentId) { exit 4 }
     $composer = Get-Pattern $editors[0] $valuePattern
     if (-not $composer -or $composer.Current.IsReadOnly -or
         -not [string]::IsNullOrWhiteSpace($composer.Current.Value)) { exit 4 }
 
-    [void](Get-VerifiedDocument)
+    if (((Get-VerifiedDocument).GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
     $composer.SetValue([string]$request.prompt)
     $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
         $typeProperty, [System.Windows.Automation.ControlType]::Button)
     $buttons = @()
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         $document = Get-VerifiedDocument
+        if (($document.GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
         $buttons = @($document.FindAll($descendants, $buttonCondition) | Where-Object {
             -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and
             $_.Current.Name -in @('Send', 'Send prompt', 'Send message')
@@ -132,7 +133,12 @@ public static class AutoDevWindow {
     if ($buttons.Count -ne 1 -or $composer.Current.Value -cne $request.prompt) { exit 4 }
     $send = Get-Pattern $buttons[0] $invokePattern
     if (-not $send) { exit 4 }
-    [void](Get-VerifiedDocument)
+    $document = Get-VerifiedDocument
+    $verifiedEditors = @($document.FindAll($descendants, $byId) |
+        Where-Object { -not $_.Current.IsOffscreen -and $_.Current.IsEnabled })
+    if (($document.GetRuntimeId() -join ':') -cne $documentId -or $verifiedEditors.Count -ne 1 -or
+        ($verifiedEditors[0].GetRuntimeId() -join ':') -cne $editorId -or
+        -not $buttons[0].Current.IsEnabled -or $buttons[0].Current.IsOffscreen) { exit 4 }
     $invoking = $true
     $send.Invoke()
     exit 0
