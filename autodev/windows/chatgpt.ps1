@@ -40,20 +40,33 @@ public static class AutoDevWindow {
         if ($element.TryGetCurrentPattern($pattern, [ref]$value)) { return $value }
     }
 
-    function Get-Composer($document) {
-        $editCondition = [System.Windows.Automation.PropertyCondition]::new(
-            $typeProperty, [System.Windows.Automation.ControlType]::Edit)
-        $editorCondition = [System.Windows.Automation.OrCondition]::new($editCondition, $documentCondition)
-        $names = @('Ask ChatGPT', 'Ask anything', 'Work with ChatGPT', 'Message ChatGPT', 'Chat with ChatGPT')
-        $visible = @($document.FindAll($descendants, $editorCondition) | Where-Object {
-            -not $_.Current.IsOffscreen -and $_.Current.IsEnabled
-        })
-        $editors = @($visible | Where-Object { $_.Current.AutomationId -ceq 'prompt-textarea' })
+    function Find-Named($scope, $names, $types) {
+        foreach ($name in $names) {
+            $condition = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+            foreach ($item in $scope.FindAll($descendants, $condition)) {
+                if (-not $item.Current.IsOffscreen -and $item.Current.ControlType.ProgrammaticName -in $types) {
+                    $item
+                }
+            }
+        }
+    }
+
+    function Get-Composer {
+        $types = @('ControlType.Edit', 'ControlType.Document')
+        $names = @('Work with ChatGPT', 'Message ChatGPT', 'Chat with ChatGPT', 'Ask anything', 'Ask ChatGPT')
+        # The native window can expose the conversation URL and composer in different UIA branches.
+        $editors = @(Find-Named $window $names $types)
         if ($editors.Count -eq 0) {
-            $editors = @($visible | Where-Object { $_.Current.Name -in $names })
+            $condition = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'prompt-textarea')
+            $editors = @($window.FindAll($descendants, $condition) | Where-Object {
+                -not $_.Current.IsOffscreen -and $_.Current.ControlType.ProgrammaticName -in $types
+            })
         }
         if ($editors.Count -eq 0) { exit 6 }
         if ($editors.Count -gt 1) { exit 7 }
+        if (-not $editors[0].Current.IsEnabled) { exit 8 }
         return $editors[0]
     }
 
@@ -120,41 +133,74 @@ public static class AutoDevWindow {
         if (-not $document) { exit 4 }
     }
 
-    $editor = Get-Composer $document
-    $editorId = $editor.GetRuntimeId() -join ':'
     $documentId = $document.GetRuntimeId() -join ':'
-    if (-not $editorId -or -not $documentId) { exit 4 }
+    if (-not $documentId) { exit 4 }
+    $initialForeground = [AutoDevWindow]::GetForegroundWindow()
+    function Assert-Target {
+        $foreground = [AutoDevWindow]::GetForegroundWindow()
+        if ($foreground -eq [IntPtr]::Zero -or ($foreground -ne $initialForeground -and $foreground -ne $handle)) {
+            exit 10
+        }
+        if (((Get-VerifiedDocument).GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
+    }
 
-    $document = Get-VerifiedDocument
-    if (($document.GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
-    $editor = Get-Composer $document
-    if (($editor.GetRuntimeId() -join ':') -cne $editorId) { exit 4 }
-    $composer = Get-Pattern $editor $valuePattern
-    if (-not $composer -or $composer.Current.IsReadOnly) { exit 8 }
-    if (-not [string]::IsNullOrEmpty($composer.Current.Value)) { exit 9 }
+    $buttonTypes = @('ControlType.Button')
+    $busyNames = @('Stop generating', 'Stop response', 'Stop streaming')
+    $readyDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    Assert-Target
+    while (@(Find-Named $window $busyNames $buttonTypes).Count -gt 0) {
+        if ([DateTime]::UtcNow -ge $readyDeadline) { exit 11 }
+        Start-Sleep -Milliseconds 250
+        Assert-Target
+    }
 
-    $composer.SetValue([string]$request.prompt)
-    $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
-        $typeProperty, [System.Windows.Automation.ControlType]::Button)
-    $buttons = @()
+    $editor = Get-Composer
+    $editorId = $editor.GetRuntimeId() -join ':'
+    if (-not $editorId) { exit 4 }
+    function Get-VerifiedComposerValue {
+        $currentEditor = Get-Composer
+        if (($currentEditor.GetRuntimeId() -join ':') -cne $editorId) { exit 4 }
+        $value = Get-Pattern $currentEditor $valuePattern
+        if (-not $value -or $value.Current.IsReadOnly) { exit 8 }
+        return $value
+    }
+
+    function Normalize-Prompt([string]$value) {
+        return $value.Replace("`r`n", "`n").Trim()
+    }
+
+    $prompt = [string]$request.prompt
+    $expectedPrompt = Normalize-Prompt $prompt
+    if (-not $expectedPrompt) { exit 4 }
+    Assert-Target
+    $composer = Get-VerifiedComposerValue
+    if (-not [string]::IsNullOrWhiteSpace($composer.Current.Value)) { exit 9 }
+    $composer.SetValue($prompt)
+
+    function Get-SendButtons {
+        Find-Named $window @('Send prompt', 'Send message', 'Send') $buttonTypes |
+            Where-Object { $_.Current.IsEnabled }
+    }
+
+    $sendId = $null
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
-        $document = Get-VerifiedDocument
-        if (($document.GetRuntimeId() -join ':') -cne $documentId) { exit 4 }
-        $buttons = @($document.FindAll($descendants, $buttonCondition) | Where-Object {
-            -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and
-            $_.Current.Name -in @('Send', 'Send prompt', 'Send message')
-        })
-        if ($buttons.Count -eq 1 -and $composer.Current.Value -ceq $request.prompt) { break }
+        Assert-Target
+        $buttons = @(Get-SendButtons)
+        if ($buttons.Count -eq 1 -and
+            (Normalize-Prompt (Get-VerifiedComposerValue).Current.Value) -ceq $expectedPrompt) {
+            $sendId = $buttons[0].GetRuntimeId() -join ':'
+            break
+        }
         Start-Sleep -Milliseconds 100
     }
-    if ($buttons.Count -ne 1 -or $composer.Current.Value -cne $request.prompt) { exit 4 }
+    if (-not $sendId) { exit 12 }
+    Assert-Target
+    $buttons = @(Get-SendButtons)
+    if ($buttons.Count -ne 1 -or ($buttons[0].GetRuntimeId() -join ':') -cne $sendId -or
+        (Normalize-Prompt (Get-VerifiedComposerValue).Current.Value) -cne $expectedPrompt) { exit 12 }
     $send = Get-Pattern $buttons[0] $invokePattern
-    if (-not $send) { exit 4 }
-    $document = Get-VerifiedDocument
-    if (($document.GetRuntimeId() -join ':') -cne $documentId -or
-        ((Get-Composer $document).GetRuntimeId() -join ':') -cne $editorId -or
-        $composer.Current.Value -cne $request.prompt -or
-        -not $buttons[0].Current.IsEnabled -or $buttons[0].Current.IsOffscreen) { exit 4 }
+    if (-not $send) { exit 12 }
+    Assert-Target
     $invoking = $true
     $send.Invoke()
     exit 0

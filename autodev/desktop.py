@@ -11,11 +11,14 @@ from .routing import Delivery, Review, conversation_identity
 
 
 WINDOWS = os.name == "nt"
-COMPOSER_BLOCKERS = {
+DESKTOP_BLOCKERS = {
     6: "The verified conversation has no recognized visible composer.",
     7: "The verified conversation has multiple matching composers.",
     8: "The verified composer does not expose writable text through Windows accessibility.",
     9: "The verified composer already contains a draft.",
+    10: "The foreground window changed or the desktop is locked.",
+    11: "The verified conversation is still responding.",
+    12: "A matching draft and one invokable Send button could not be verified.",
 }
 
 
@@ -28,6 +31,10 @@ class WindowsDesktop:
 
     def submit(self, review: Review) -> Delivery:
         return self._invoke(review.conversation_url, self.prompt_for(review), inspect=False)
+
+    def test_send(self, conversation_url: str) -> Delivery:
+        prompt = "AutoDev Supervisor test. Reply with AUTODEV OK. Use no tools and take no other action."
+        return self._invoke(conversation_url, prompt, inspect=False)
 
     @staticmethod
     def _invoke(conversation_url: str, prompt: str, *, inspect: bool) -> Delivery:
@@ -49,9 +56,9 @@ class WindowsDesktop:
             return Delivery.UNCERTAIN
         if result.returncode == 0:
             return Delivery.SUBMITTED
-        if result.returncode in COMPOSER_BLOCKERS:
+        if result.returncode in DESKTOP_BLOCKERS:
             logging.getLogger(__name__).warning(
-                "Stopped before Send. %s", COMPOSER_BLOCKERS[result.returncode]
+                "Stopped before Send. %s", DESKTOP_BLOCKERS[result.returncode]
             )
             return Delivery.BLOCKED_BEFORE_SEND
         if result.returncode == 4:
@@ -60,19 +67,35 @@ class WindowsDesktop:
 
 
 def main() -> int:
-    """Probe native conversation identity without filling or sending a prompt."""
+    """Verify a Windows ChatGPT conversation or send a one-shot sandbox test."""
     import argparse
 
     parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("conversation_url")
+    parser.add_argument("conversation_url", nargs="?")
+    parser.add_argument("--test-send", action="store_true", help="Send one harmless message to a dedicated test chat.")
     args = parser.parse_args()
     if not WINDOWS:
-        print("This read-only check requires the code laptop's Windows session.")
+        print("This check requires the code laptop's Windows session.")
         return 1
+    url = args.conversation_url
+    if args.test_send and not url:
+        url = input("Paste the URL of the dedicated AutoDev test chat: ").strip()
+    if not url:
+        parser.error("a conversation URL is required for inspection")
+    desktop = WindowsDesktop(lambda _: "")
     try:
-        result = WindowsDesktop(lambda _: "").inspect(args.conversation_url)
+        result = desktop.test_send(url) if args.test_send else desktop.inspect(url)
     except (OSError, ValueError, KeyError) as exc:
         print(f"Conversation check could not run: {exc}")
+        return 1
+    if args.test_send:
+        if result == Delivery.SUBMITTED:
+            print("Send invoked. Look for AUTODEV OK in the AutoDev test chat.")
+            return 0
+        if result == Delivery.UNCERTAIN:
+            print("Send outcome uncertain. Check the AutoDev test chat before retrying.")
+        else:
+            print("Test stopped before Send.")
         return 1
     if result == Delivery.SUBMITTED:
         print("Verified the exact active ChatGPT conversation. No message was sent.")

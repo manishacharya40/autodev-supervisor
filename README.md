@@ -215,5 +215,13 @@ to its private browser URL after normalizing the address. This is evidence
 for one exact conversation on the code laptop. The packaged probe now uses
 the same visible-window approach. The packaged helper and live send path
 still require Windows acceptance. The sender now verifies the exact visible
-conversation, editor, and Send control through UI Automation. It does not
-require foreground focus when the correct conversation is already selected.
+conversation through UI Automation. It uses the ATM Pro launcher's native
+window-wide composer and Send lookups, because the active route and the
+controls can be exposed separately in the native accessibility tree. It
+checks the exact route and control identities before submission. It can start
+with PowerShell in front when the correct chat is already selected.
+
+Run `Test-Chat.cmd` with only the dedicated AutoDev test conversation selected
+to try one harmless send. Paste that conversation's URL when prompted.
+The test sends no GitHub instructions and uses no project configuration.
+Look for `AUTODEV OK` in the test chat to confirm delivery.

@@ -54,7 +54,7 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(payload["conversation_url"], self.project["conversation_url"])
             self.assertTrue(payload["inspect"])
 
-    def test_windows_adapter_reports_composer_blockers_without_exposing_input(self):
+    def test_windows_adapter_reports_desktop_blockers_without_exposing_input(self):
         desktop = WindowsDesktop(lambda _: "")
         with (patch("autodev.desktop.WINDOWS", True),
               patch.dict("autodev.desktop.os.environ", {"SystemRoot": str(self.root)}),
@@ -64,6 +64,9 @@ class PilotTests(unittest.TestCase):
                 (7, "multiple matching composers"),
                 (8, "does not expose writable text"),
                 (9, "already contains a draft"),
+                (10, "foreground window changed"),
+                (11, "still responding"),
+                (12, "invokable Send button"),
             ):
                 with self.subTest(code=code), self.assertLogs("autodev.desktop", "WARNING") as logs:
                     run.return_value = subprocess.CompletedProcess([], code, stdout=b"private text")
@@ -71,3 +74,13 @@ class PilotTests(unittest.TestCase):
                     self.assertEqual(outcome, Delivery.BLOCKED_BEFORE_SEND)
                     self.assertIn(reason, logs.output[0])
                     self.assertNotIn("private text", logs.output[0])
+
+    def test_windows_chat_smoke_send_uses_fixed_prompt_without_review_context(self):
+        desktop = WindowsDesktop(lambda _: self.fail("Smoke send must not request a review prompt"))
+        url = self.project["conversation_url"]
+        with patch.object(desktop, "_invoke", return_value=Delivery.SUBMITTED) as invoke:
+            self.assertEqual(desktop.test_send(url), Delivery.SUBMITTED)
+            invoke.assert_called_once()
+            self.assertEqual(invoke.call_args.args[0], url)
+            self.assertIn("Reply with AUTODEV OK", invoke.call_args.args[1])
+            self.assertEqual(invoke.call_args.kwargs, {"inspect": False})
