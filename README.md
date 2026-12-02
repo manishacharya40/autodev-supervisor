@@ -211,11 +211,14 @@ conversation UUID and exact project path.
 
 
 A read-only inline Windows check matched one visible native conversation
-to its private browser URL after normalizing the address. This is evidence
-for one exact conversation on the code laptop. The packaged probe now uses
-the same visible-window approach. The packaged helper and live send path
-still require Windows acceptance. The sender now verifies the exact visible
-conversation through UI Automation. It uses the ATM Pro launcher's native
+to its private browser URL after normalizing the address. The operator then
+reported receiving `AUTODEV OK` from the packaged `feb0814` one-shot send
+on the code laptop. This verifies one selected conversation and one live
+desktop send. A live GitHub review receipt and automatic conversation
+switching still need separate acceptance.
+
+The sender verifies the exact visible conversation through UI Automation.
+It uses the ATM Pro launcher's native
 window-wide composer and Send lookups, because the active route and the
 controls can be exposed separately in the native accessibility tree. It
 checks the exact route and control identities before submission. It can start
