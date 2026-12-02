@@ -83,10 +83,7 @@ public static class AutoDevWindow {
     }
 
     $stage = 'route'
-    $expectedRoute = Get-ChatRoute $request.conversation_url
-    if (-not $expectedRoute) { exit 14 }
-
-    function Get-VerifiedDocument {
+    function Get-ActiveDocument {
         $visibleWindow = Get-ChatWindow
         if (-not $visibleWindow -or [IntPtr]$visibleWindow.Current.NativeWindowHandle -ne $handle) {
             throw 'One matching native ChatGPT window must stay visible.'
@@ -101,9 +98,25 @@ public static class AutoDevWindow {
             }
         )
         if ($candidates.Count -ne 1) { throw 'One visible conversation route could not be verified.' }
-        $url = (Get-Pattern $candidates[0] $valuePattern).Current.Value
-        if ((Get-ChatRoute $url) -cne $expectedRoute) { throw 'The active conversation route does not match.' }
         return $candidates[0]
+    }
+
+    if ($request.discover) {
+        $active = Get-ActiveDocument
+        $route = Get-ChatRoute (Get-Pattern $active $valuePattern).Current.Value
+        if (-not $route) { exit 14 }
+        Write-Output "https://chatgpt.com$route"
+        exit 0
+    }
+
+    $expectedRoute = Get-ChatRoute $request.conversation_url
+    if (-not $expectedRoute) { exit 14 }
+    function Get-VerifiedDocument {
+        $active = Get-ActiveDocument
+        if ((Get-ChatRoute (Get-Pattern $active $valuePattern).Current.Value) -cne $expectedRoute) {
+            throw 'The active conversation route does not match.'
+        }
+        return $active
     }
 
     if ($request.inspect) {

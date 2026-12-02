@@ -228,3 +228,11 @@ Run `Test-Chat.cmd` with only the dedicated AutoDev test conversation selected
 to try one harmless send. Paste that conversation's URL when prompted.
 The test sends no GitHub instructions and uses no project configuration.
 Look for `AUTODEV OK` in the test chat to confirm delivery.
+
+A sandbox test package can include a `sandbox-review.json` fixture and
+`Run-Sandbox-Review.cmd`. This launcher checks the pinned preflight comment,
+clones the sandbox with the locally signed-in GitHub CLI, verifies the pinned
+evidence, and submits and verifies one review receipt. Select the dedicated
+test chat before running it and confirm that choice once. The launcher saves
+its checkout and receipt state in `sandbox-review-state`. Rerunning a submitted
+or uncertain review resumes receipt checking without another submission.

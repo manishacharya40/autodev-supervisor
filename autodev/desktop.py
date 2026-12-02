@@ -49,19 +49,34 @@ class WindowsDesktop:
         return self._invoke(conversation_url, prompt, inspect=False)
 
     @staticmethod
-    def _invoke(conversation_url: str, prompt: str, *, inspect: bool) -> Delivery:
+    def _run_helper(payload: dict) -> subprocess.CompletedProcess:
+        helper = Path(__file__).resolve().parent / "windows" / "chatgpt.ps1"
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        return subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-STA", "-File", str(helper)],
+            env={**os.environ, "AUTODEV_CHATGPT_REQUEST": json.dumps(payload)},
+            capture_output=True, timeout=30,
+        )
+
+    @classmethod
+    def discover_open_chat(cls) -> str:
+        if not WINDOWS:
+            raise RuntimeError("The chat lookup requires the Windows desktop app.")
+        result = cls._run_helper({"discover": True})
+        if result.returncode:
+            detail = DESKTOP_BLOCKERS.get(result.returncode, "The open ChatGPT conversation could not be identified.")
+            raise RuntimeError(detail)
+        url = result.stdout.decode("ascii").strip()
+        conversation_identity(url)
+        return url
+
+    @classmethod
+    def _invoke(cls, conversation_url: str, prompt: str, *, inspect: bool) -> Delivery:
         conversation_identity(conversation_url)
         if not WINDOWS:
             return Delivery.BLOCKED_BEFORE_SEND
-        helper = Path(__file__).resolve().parent / "windows" / "chatgpt.ps1"
-        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        payload = json.dumps({"conversation_url": conversation_url, "prompt": prompt, "inspect": inspect})
-        env = {**os.environ, "AUTODEV_CHATGPT_REQUEST": payload}
         try:
-            result = subprocess.run(
-                [str(powershell), "-NoProfile", "-NonInteractive", "-STA", "-File", str(helper)],
-                env=env, capture_output=True, timeout=30,
-            )
+            result = cls._run_helper({"conversation_url": conversation_url, "prompt": prompt, "inspect": inspect})
         except FileNotFoundError:
             logging.getLogger(__name__).warning("PowerShell could not be started.")
             return Delivery.BLOCKED_BEFORE_SEND
