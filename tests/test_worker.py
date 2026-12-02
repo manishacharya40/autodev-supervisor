@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from autodev.model_failover import DiscoveryResult, ModelInfo, ProviderUnavailable, utc_now
+from autodev.github import TransientGitHubError
 from autodev.opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from autodev.routing import ReviewRouter
 from autodev.sandbox import sandbox_conversation
@@ -153,6 +154,18 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([call.args for call in publisher.call_args_list], [(task, folder), (task, folder)])
         self.assertEqual(len((folder / "stdout.log").read_text().splitlines()), 1)
 
+    def test_publication_network_wait_does_not_retry_before_its_checkpoint_time(self):
+        task, models = self.setup_task("network")
+        publisher = Mock(side_effect=[TransientGitHubError("Temporary failure"), None])
+        first = self.runner.execute(task, models, publish=publisher)
+        self.assertEqual(first.status, "publication_wait")
+        restarted = WorkerRunner(self.root / "state")
+        self.assertEqual(restarted.execute(task, models, publish=publisher).retry_at, first.retry_at)
+        publisher.assert_called_once()
+        with patch("autodev.worker.time.time", return_value=first.retry_at + 1):
+            self.assertEqual(restarted.execute(task, models, publish=publisher).status, "review_queued")
+        models.select.assert_called_once()
+
     def test_timeout_keeps_a_sanitized_startup_stage(self):
         import os
         task, models = self.setup_task("diagnostics", "diagnostic-timeout")
@@ -221,6 +234,24 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result.status, "succeeded")
         models.select.assert_called_with(tried={"fixture/previous"})
         self.assertEqual(models.record_model_failure.call_args.args[1].message, FREE_LIMIT_MESSAGE)
+
+    def test_clean_read_only_crash_recovers_only_after_the_original_process_is_gone(self):
+        task, models = self.setup_task("crash")
+        models.select.side_effect = ProviderUnavailable("setup", retry_at=time.time() + 60)
+        self.runner.execute(task, models)
+        path = self.root / "state/crash/TASK-1/checkpoint.json"
+        checkpoint = json.loads(path.read_text())
+        checkpoint.update(status="running", retry_at=None, stop_generation=0,
+                          worker_process={"pid": 99, "identity": "original"})
+        path.write_text(json.dumps(checkpoint), encoding="utf-8")
+        models.settings["opencode_readonly"] = True
+        models.select.side_effect = None
+        with patch("autodev.worker.process_identity", return_value=("live", "original")):
+            with self.assertRaisesRegex(ValueError, "crash reconciliation"):
+                self.runner.execute(task, models)
+        with patch("autodev.worker.process_identity", return_value=("gone", None)):
+            self.assertEqual(self.runner.execute(task, models).status, "succeeded")
+        self.assertEqual(json.loads(path.read_text())["crash_recoveries"], 1)
 
 
     def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):

@@ -36,3 +36,14 @@ a { color:#afc8fc; overflow-wrap:anywhere; }
 #control-status { min-height:1.3em; margin:8px 0; font-size:.88rem; }
 .canvas { margin-top:12px; border-left:2px solid #59768d; padding-left:12px; }
 .canvas h3 { font-size:.92rem; margin:0; }
+.project-actions { margin-top:12px; }
+dialog { color:inherit; background:#1a2430; border:1px solid #52627b; border-radius:10px; width:min(540px,90vw); max-height:85vh; overflow:auto; }
+dialog::backdrop { background:rgb(9 13 20 / .74); }
+.setup-form { display:grid; gap:12px; padding:10px; }
+.setup-form label { display:grid; gap:4px; font-size:.9rem; }
+.setup-form label.check-row { display:flex; align-items:center; gap:8px; }
+.setup-form .check-row input { width:auto; }
+.setup-form input,.setup-form textarea { box-sizing:border-box; width:100%; background:#101820; color:#edf2f5; border:1px solid #52627b; border-radius:5px; padding:8px; font:inherit; }
+.form-status:empty { display:none; }
+.history { width:100%; margin-top:10px; border-collapse:collapse; font-size:.85rem; }
+.history td,.history th { text-align:left; padding:6px; border-bottom:1px solid #374150; overflow-wrap:anywhere; }

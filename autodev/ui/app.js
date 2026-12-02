@@ -3,6 +3,10 @@ const count = document.querySelector("#count");
 const updated = document.querySelector("#updated");
 const globalControls = document.querySelector("#global-controls");
 const controlStatus = document.querySelector("#control-status");
+const projectDialog = document.querySelector("#project-dialog");
+const handoverDialog = document.querySelector("#handover-dialog");
+const resourceDialog = document.querySelector("#resource-dialog");
+let resourcePolicy = {};
 let controlToken = "";
 let actionPending = false;
 let refreshPending = false;
@@ -31,6 +35,105 @@ function date(value) {
   const time = new Date(value);
   return Number.isNaN(time.valueOf()) ? "Unknown time" : time.toLocaleString();
 }
+async function setupCheck(project = null) {
+  try {
+    const response = await request("/api/setup-check", {project});
+    const data = await response.json();
+    const entries = [
+      ["Python", data.python], ["Git", data.git ? "available" : "install required"],
+      ["GitHub CLI", !data.github_cli ? "install required" : data.github_signed_in ? "signed in" : "sign-in required"]
+    ];
+    if (project) entries.push(["OpenCode", data.opencode ? "available" : "check executable"],
+      ["Repository", data.repository_readable ? "readable" : "unverified"],
+      ["Desktop chat", data.chat_verified ? "verified" : "open the registered chat"]);
+    controlStatus.textContent = entries.map(([name, status]) => `${name} · ${status}`).join(" | ");
+  } catch (error) {
+    controlStatus.textContent = error.message;
+  }
+}
+async function request(path, data, mime = "application/json") {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": mime, "X-AutoDev-Control": controlToken},
+    body: mime === "application/json" ? JSON.stringify(data) : data
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.error ?? "AutoDev could not apply this request.");
+  }
+  return response;
+}
+function setupForm(dialog, path, transform) {
+  const form = dialog.querySelector("form");
+  form.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const status = form.querySelector(".form-status");
+    const submit = form.querySelector("button[type=submit]");
+    submit.disabled = true;
+    try {
+      await request(path, transform(Object.fromEntries(new FormData(form))));
+      dialog.close();
+      controlStatus.textContent = path === "/api/handover" ? "Handover prepared. Waiting for the new supervisor."
+        : path === "/api/resources" ? "Resource settings saved." : "Project saved.";
+      await refresh();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+setupForm(projectDialog, "/api/projects", data => {
+  for (const field of ["receipt_issue", "receipt_author", "receipt_app"]) data[field] = Number(data[field]);
+  for (const field of ["plan", "memory", "code_policy"]) {
+    if (data[field].trim()) data[field] = JSON.parse(data[field]);
+    else delete data[field];
+  }
+  data.publish_worker_answer = data.publish_worker_answer === "on";
+  return data;
+});
+setupForm(handoverDialog, "/api/handover", data => data);
+setupForm(resourceDialog, "/api/resources", data => Object.fromEntries(
+  Object.entries(data).map(([name, value]) => [name, Number(value)])));
+document.querySelector("#resource-settings").addEventListener("click", () => {
+  for (const [name, value] of Object.entries(resourcePolicy)) {
+    const input = resourceDialog.querySelector(`[name="${name}"]`);
+    if (input) input.value = value;
+  }
+  resourceDialog.showModal();
+});
+document.querySelector("#add-project").addEventListener("click", () => projectDialog.showModal());
+document.querySelector("#check-setup").addEventListener("click", () => setupCheck());
+document.querySelector("#export-projects").addEventListener("click", async () => {
+  try {
+    const response = await request("/api/export", {});
+    const url = URL.createObjectURL(await response.blob());
+    const download = document.createElement("a");
+    download.href = url;
+    download.download = "AutoDev-Projects.zip";
+    download.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    controlStatus.textContent = "Project backup exported.";
+  } catch (error) {
+    controlStatus.textContent = error.message;
+  }
+});
+const importFile = document.querySelector("#import-file");
+document.querySelector("#import-projects").addEventListener("click", () => importFile.click());
+importFile.addEventListener("change", async () => {
+  const file = importFile.files[0];
+  if (!file) return;
+  try {
+    await request("/api/import", file, "application/zip");
+    controlStatus.textContent = "Project backup imported.";
+    await refresh();
+  } catch (error) {
+    controlStatus.textContent = error.message;
+  } finally {
+    importFile.value = "";
+  }
+});
 function renderControls(target, labels, project = null) {
   target.replaceChildren();
   for (const [action, label] of labels) {
@@ -74,10 +177,13 @@ function renderProject(project, open) {
   const review = state?.review;
   const handover = state?.handover;
   const awaitingHandover = handover && handover.activated_at === null;
+  const receiptOverdue = ["submitted", "uncertain"].includes(review?.state)
+    && Date.now() - new Date(review.updated_at).valueOf() > 5 * 60 * 1000;
   const supervisorState = !project.registered ? ["Setup needed", "wait"]
     : awaitingHandover ? ["Handing over", "wait"]
     : state.mode === "stopped" ? ["Stopped", "wait"]
     : state.mode === "paused" ? ["Paused", "wait"]
+    : receiptOverdue ? ["Review receipt overdue", "error"]
     : (supervisorLabels[review?.state] ?? ["No review recorded", ""]);
   supervisor.append(badge(supervisorState));
   if (review?.task_id) supervisor.append(node("p", review.task_id, "meta"));
@@ -85,7 +191,16 @@ function renderProject(project, open) {
   const worker = node("div");
   worker.append(node("span", "OpenCode worker", "label"));
   const checkpoint = project.worker;
-  const workerState = checkpoint?.reason === "account_quota_exhausted" ? ["Out of credit", "wait"]
+  const phase = checkpoint?.publication_phase?.state;
+  const workerState = checkpoint?.heartbeat_stale ? ["Worker heartbeat overdue", "error"]
+    : checkpoint?.publication_retry ? (checkpoint.publication_retry.retry_at
+      ? ["Publication retry", "wait"] : ["Publication retries exhausted", "error"])
+    : project.dispatch?.state === "blocked" ? ["Blocked", "error"]
+    : phase === "blocked" ? ["Publication blocked", "error"]
+    : phase === "testing" ? ["Testing", ""]
+    : ["staging_evidence", "publishing_evidence", "verifying_evidence"].includes(phase)
+      ? ["Publishing evidence", ""]
+    : checkpoint?.reason === "account_quota_exhausted" ? ["Out of credit", "wait"]
     : (workerLabels[checkpoint?.status] ?? ["No worker run recorded", ""]);
   worker.append(badge(workerState));
   if (checkpoint) {
@@ -103,6 +218,47 @@ function renderProject(project, open) {
       : [[state.mode === "paused" ? "resume" : "pause", state.mode === "paused" ? "Resume" : "Pause"],
          ["stop", "Stop"]];
     renderControls(actions, available, project.id);
+    const handoverButton = node("button", awaitingHandover && handover.delivery === "blocked" ?
+      "Retry handover" : "Change supervisor");
+    handoverButton.type = "button";
+    handoverButton.disabled = awaitingHandover && handover.delivery !== "blocked";
+    handoverButton.addEventListener("click", async () => {
+      if (awaitingHandover) {
+        try {
+          await request("/api/handover/retry", {project:project.id});
+          await refresh();
+        } catch (error) {
+          controlStatus.textContent = error.message;
+        }
+      } else {
+        handoverDialog.querySelector("form").reset();
+        handoverDialog.querySelector(".form-status").textContent = "";
+        handoverDialog.querySelector("[name=project]").value = project.id;
+        handoverDialog.showModal();
+      }
+    });
+    actions.append(handoverButton);
+    const check = node("button", "Check connection");
+    check.type = "button";
+    check.addEventListener("click", () => setupCheck(project.id));
+    actions.append(check);
+    if (project.checkout_missing) {
+      const restore = node("button", "Restore checkout");
+      restore.type = "button";
+      restore.addEventListener("click", async () => {
+        restore.disabled = true;
+        controlStatus.textContent = "Restoring the checkout from GitHub…";
+        try {
+          await request("/api/restore-checkout", {project:project.id});
+          controlStatus.textContent = "Checkout restored.";
+          await refresh();
+        } catch (error) {
+          controlStatus.textContent = error.message;
+          restore.disabled = false;
+        }
+      });
+      actions.append(restore);
+    }
     totals.append(actions);
   }
   const details = node("details", null, "details");
@@ -117,10 +273,61 @@ function renderProject(project, open) {
   conversation.append(link);
   details.append(conversation);
   if (state) details.append(node("p", `Supervisor generation ${state.generation}`, "meta"));
+  if (awaitingHandover) details.append(node("p", `Handover delivery ${handover.delivery}`, "meta"));
+  if (project.receipt_issue) {
+    const github = node("a", "View GitHub review receipts");
+    github.href = project.receipt_issue;
+    github.target = "_blank";
+    github.rel = "noopener noreferrer";
+    const paragraph = node("p");
+    paragraph.append(github);
+    details.append(paragraph);
+  }
+  if (project.plan.length) {
+    const plan = node("ol");
+    for (const id of project.plan) {
+      const recorded = state?.history.find(review => review.task_id === id);
+      plan.append(node("li", recorded?.verdict ? `${id} · ${recorded.verdict}` : id, "meta"));
+    }
+    details.append(node("h3", "Approved plan"), plan);
+  }
+  if (state?.history.length) {
+    const table = node("table", null, "history");
+    const heading = table.createTHead().insertRow();
+    for (const label of ["Task", "Review result", "Evidence"]) heading.append(node("th", label));
+    const body = table.createTBody();
+    for (const entry of state.history) {
+      const row = body.insertRow();
+      row.insertCell().textContent = entry.task_id;
+      row.insertCell().textContent = entry.verdict ?? entry.state;
+      const evidence = node("a", entry.evidence_commit.slice(0, 10));
+      evidence.href = `https://github.com/${project.repository}/commit/${entry.evidence_commit}`;
+      evidence.target = "_blank";
+      evidence.rel = "noopener noreferrer";
+      row.insertCell().append(evidence);
+    }
+    details.append(node("h3", "Task history"), table);
+  }
   if (review?.verdict) details.append(node("p", `Recorded verdict: ${review.verdict}`, "meta"));
   if (review?.evidence_commit) details.append(node("p", `Evidence commit: ${review.evidence_commit}`, "meta"));
+  if (review?.evidence_commit) {
+    const tests = node("a", "Open recorded test evidence");
+    const root = project.evidence_root.split("/").map(encodeURIComponent).join("/");
+    tests.href = `https://github.com/${project.repository}/blob/${review.evidence_commit}/${root}/tasks/${encodeURIComponent(review.task_id)}/test_results.md`;
+    tests.target = "_blank";
+    tests.rel = "noopener noreferrer";
+    details.append(tests);
+  }
   if (review?.receipt_id) details.append(node("p", `Receipt ID: ${review.receipt_id}`, "meta"));
   if (checkpoint?.reason) details.append(node("p", `Worker checkpoint: ${checkpoint.reason}`, "meta"));
+  if (project.dispatch) {
+    details.append(node("p", [project.dispatch.state.replaceAll("_", " "), project.dispatch.reason]
+      .filter(Boolean).join(" · "), "meta"));
+  }
+  if (checkpoint?.publication_retry?.reason) {
+    const retry = checkpoint.publication_retry;
+    details.append(node("p", `${retry.reason}${retry.retry_at ? ` · Next retry ${date(retry.retry_at * 1000)}` : " · Retries exhausted"}`, "meta"));
+  }
   if (checkpoint?.started_at) details.append(node("p", `Worker started ${date(checkpoint.started_at)}`, "meta"));
   if (Number.isFinite(checkpoint?.worker_seconds)) {
     details.append(node("p", `Recorded worker time: ${Math.round(checkpoint.worker_seconds)} seconds`, "meta"));
@@ -168,6 +375,9 @@ async function refresh() {
     const response = await fetch("/api/status", {cache:"no-store"});
     if (!response.ok) throw new Error("Status unavailable");
     const state = await response.json();
+    resourcePolicy = state.resources;
+    document.querySelector("#service-status").textContent = state.service
+      ? [state.service.state.replaceAll("_", " "), state.service.reason].filter(Boolean).join(" · ") : "";
     const selected = document.activeElement?.dataset;
     const open = new Set([...board.querySelectorAll("details[open]")].map(item => item.dataset.project));
     controlToken = state.control_token;

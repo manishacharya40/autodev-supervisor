@@ -8,9 +8,20 @@ import json
 from pathlib import Path
 import sqlite3
 import secrets
+import shutil
+import subprocess
+import sys
+import zipfile
 
 from .canvas import conversation_status
-from .routing import CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, conversation_identity
+from .desktop import WindowsDesktop
+from .github import GitHubReader, IssueReceiptReader, _repository, _safe_path
+from .handover import HandoverService
+from .model_failover import atomic_write_json
+from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
+from .resources import resource_policy
+from .routing import CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, conversation_identity, desktop_lock
+from .standing import StandingPlan
 
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -36,10 +47,21 @@ def _latest_worker(root: Path, project_id: str) -> dict | None:
     if not checkpoints:
         return None
     updated, task, data = max(checkpoints, key=lambda entry: entry[:2])
+    heartbeat_stale = data.get("status") in {"starting", "running"} and (datetime.now(UTC) - updated).total_seconds() > 20
+    retry_path = root / "workers" / project_id / task / "publication_retry.json"
+    try:
+        publication_retry = json.loads(retry_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        publication_retry = None
+    try:
+        publication_phase = json.loads(retry_path.with_name("publication_phase.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        publication_phase = None
     return {"task": task, "status": data.get("status"), "model": data.get("model"),
             "reason": data.get("reason"), "retry_at": data.get("retry_at"), "updated_at": updated.isoformat(),
             "started_at": data.get("started_at"), "worker_seconds": data.get("worker_seconds"),
-            "model_failures": data.get("model_failures", [])}
+            "model_failures": data.get("model_failures", []), "heartbeat_stale": heartbeat_stale,
+            "publication_retry": publication_retry, "publication_phase": publication_phase}
 
 
 def _read_reviews(database: Path) -> dict:
@@ -52,7 +74,10 @@ def _read_reviews(database: Path) -> dict:
         for project in db.execute("SELECT project_id,repository,conversation_url,generation,paused FROM projects"):
             key = project["project_id"]
             latest = db.execute("""
-                SELECT task_id,state,verdict,evidence_commit,receipt_id FROM reviews
+                SELECT task_id,state,verdict,evidence_commit,receipt_id,
+                    (SELECT recorded_at FROM events e WHERE e.request_id=reviews.request_id
+                     ORDER BY sequence DESC LIMIT 1) AS updated_at
+                FROM reviews
                 WHERE project_id=?
                 ORDER BY (state != 'reviewed') DESC,
                     CASE WHEN state != 'reviewed' THEN sequence ELSE -sequence END LIMIT 1
@@ -67,15 +92,20 @@ def _read_reviews(database: Path) -> dict:
                 WHERE r.project_id=? ORDER BY e.sequence DESC LIMIT 30
             """, (key,))]
             handover = db.execute("""
-                SELECT generation,activated_at FROM handovers
+                SELECT generation,activated_at,COALESCE(d.state,'ready') AS delivery
+                FROM handovers LEFT JOIN handover_deliveries d USING(project_id,generation)
                 WHERE project_id=? ORDER BY generation DESC LIMIT 1
             """, (key,)).fetchone()
+            history = [dict(row) for row in db.execute("""
+                SELECT task_id,state,verdict,evidence_commit,receipt_id,generation FROM reviews
+                WHERE project_id=? ORDER BY sequence DESC LIMIT 50
+            """, (key,))]
             result[key] = {
                 "repository": project["repository"], "conversation_url": project["conversation_url"],
                 "generation": project["generation"], "mode": ProjectMode(project["paused"]).name.lower(),
                 "review": dict(latest) if latest else None,
                 "reviewed": totals["reviewed"], "pending": totals["pending"],
-                "handover": dict(handover) if handover else None, "activity": activity,
+                "handover": dict(handover) if handover else None, "activity": activity, "history": history,
             }
         return result
 
@@ -96,6 +126,10 @@ def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
         conversation = actual["conversation_url"] if actual else project["conversation_url"]
         conversation_identity(conversation)
         canvas = None
+        try:
+            dispatch = json.loads((root / "dispatch" / f"{key}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            dispatch = None
         if include_canvas and project.get("canvas"):
             try:
                 canvas = conversation_status(project["canvas"])
@@ -107,14 +141,56 @@ def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
             "branch": project["branch"], "conversation_url": conversation,
             "registered": actual is not None,
             "supervisor": actual,
+            "dispatch": dispatch,
             "worker": _latest_worker(root, key), "canvas": canvas,
+            "plan": [entry["task_id"] for entry in project.get("approved_readonly_plan", [])],
+            "evidence_root": project.get("evidence_root", "exchange"),
+            "checkout_missing": bool(project.get("checkout")) and not (config.parent / project["checkout"]).exists(),
+            "receipt_issue": (f"https://github.com/{project['receipts']['repository']}/issues/{project['receipts']['issue']}"
+                              if "receipts" in project else None),
         })
-    return {"observed_at": datetime.now(UTC).isoformat(), "projects": rows}
+    try:
+        service = json.loads((config.parent / "service.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        service = None
+    return {"observed_at": datetime.now(UTC).isoformat(), "projects": rows, "service": service,
+            "resources": resource_policy(settings.get("resources", {}))}
+
+
+def dependency_check(settings: dict, selected: str | None) -> dict:
+    gh = shutil.which("gh")
+    git = shutil.which("git")
+    github_auth = False
+    if gh:
+        try:
+            github_auth = subprocess.run([gh, "auth", "status", "--hostname", "github.com"],
+                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    result = {"python": ".".join(map(str, sys.version_info[:3])), "git": bool(git),
+              "github_cli": bool(gh), "github_signed_in": github_auth}
+    if selected is not None:
+        project = next((row for row in settings["projects"] if row["id"] == selected), None)
+        if project is None:
+            raise ValueError("Project is not configured.")
+        result["opencode"] = Path(project["opencode"]["settings"]["opencode_executable"]).is_file()
+        try:
+            repository = GitHubReader().get(f"repos/{_repository(project['repository'])}") if github_auth else None
+            result["repository_readable"] = bool(repository)
+        except (OSError, KeyError, RuntimeError, subprocess.SubprocessError):
+            result["repository_readable"] = False
+        try:
+            result["chat_verified"] = WindowsDesktop(lambda _: "").inspect(project["conversation_url"]).value == "submitted"
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            result["chat_verified"] = False
+    return result
 
 
 def handler_for(config: Path):
     action_token = secrets.token_urlsafe(32)
     control_paths = {f"/api/control/{action}": action for action in CONTROL_TRANSITIONS}
+    local_actions = {"/api/projects", "/api/handover", "/api/handover/retry",
+                     "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -143,14 +219,28 @@ def handler_for(config: Path):
                 self.send_error(403)
                 return
             action = control_paths.get(self.path)
-            if action is None:
+            if action is None and self.path not in local_actions:
                 self.send_error(404)
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= 512:
+                if self.path == "/api/import":
+                    if not 1 <= length <= MAX_ARCHIVE or self.headers.get("Content-Type") != "application/zip":
+                        raise ValueError("Choose an AutoDev ZIP archive within the size limit.")
+                    import_projects(config, self.rfile.read(length))
+                    self._send(200, "application/json", b'{"imported":true}')
+                    return
+                if self.path == "/api/export":
+                    self._send(200, "application/zip", export_projects(config))
+                    return
+                limit = 32768 if self.path == "/api/projects" else 512
+                if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= limit:
                     raise ValueError("Invalid request")
                 body = json.loads(self.rfile.read(length))
+                if self.path in local_actions:
+                    result = self._local_action(body)
+                    self._send(200, "application/json", json.dumps(result).encode())
+                    return
                 if type(body) is not dict or set(body) != {"project"}:
                     raise ValueError("Expected a project selector")
                 selected = body["project"]
@@ -166,13 +256,104 @@ def handler_for(config: Path):
                     return
                 if scopes:
                     ReviewRouter(root / "reviews.sqlite3").control(action, scopes)
+            except subprocess.SubprocessError:
+                self._send(409, "application/json", b'{"error":"Git checkout could not be restored. Check repository access and branch."}')
+                return
             except (OSError, sqlite3.Error):
                 self._send(409, "application/json", b'{"error":"Control is busy. Try again after the current submission."}')
                 return
-            except (ValueError, TypeError, KeyError):
-                self._send(400, "application/json", b'{"error":"Project control request is invalid."}')
+            except (ValueError, TypeError, KeyError, zipfile.BadZipFile) as exc:
+                message = str(exc) if self.path in local_actions and isinstance(exc, ValueError) else "Project control request is invalid."
+                self._send(400, "application/json", json.dumps({"error": message}).encode())
                 return
             self._send(200, "application/json", json.dumps({"projects": scopes}).encode())
+
+        def _local_action(self, body):
+            settings = json.loads(config.read_text(encoding="utf-8-sig"))
+            root = (config.parent / settings["state"]).resolve()
+            if self.path == "/api/resources":
+                policy = resource_policy(body)
+                with desktop_lock(config.with_suffix(".setup.lock")):
+                    settings = json.loads(config.read_text(encoding="utf-8-sig"))
+                    settings["resources"] = policy
+                    atomic_write_json(config, settings)
+                return policy
+            if self.path == "/api/setup-check":
+                selected = body.get("project")
+                if selected is not None:
+                    active = _read_reviews(root / "reviews.sqlite3").get(selected)
+                    if active:
+                        settings["projects"] = [{**row, "conversation_url": active["conversation_url"]}
+                                                if row["id"] == selected else row for row in settings["projects"]]
+                return dependency_check(settings, selected)
+            if self.path == "/api/restore-checkout":
+                restored = restore_checkout(config, body["project"])
+                return {"checkout": str(restored)}
+            if self.path == "/api/projects":
+                key = body["id"]
+                fields = ("name", "repository", "checkout", "branch", "conversation_url",
+                          "receipt_repository", "provider", "credential_profile", "executable")
+                if not isinstance(key, str) or not TASK.fullmatch(key) or any(
+                        not isinstance(body.get(field), str) or not body[field].strip() for field in fields):
+                    raise ValueError("Enter a valid project ID and complete all project fields.")
+                repository = _repository(body["repository"])
+                conversation_identity(body["conversation_url"])
+                checkout = Path(body["checkout"])
+                if not checkout.is_absolute() or checkout.resolve().is_relative_to(root) or root.is_relative_to(checkout.resolve()):
+                    raise ValueError("Choose an absolute checkout path outside AutoDev state.")
+                _safe_path(body["branch"])
+                reader = IssueReceiptReader(_repository(body["receipt_repository"]),
+                                            body["receipt_issue"], body["receipt_author"], body["receipt_app"])
+                project = {field: body[field] for field in ("id", "name", "checkout", "branch", "conversation_url")}
+                project.update(repository=repository, evidence_root="exchange",
+                               receipts={"repository": reader.repository, "issue": reader.issue,
+                                         "author_id": reader.author_id, "app_id": reader.app_id},
+                               opencode={"provider": body["provider"], "credential_profile": body["credential_profile"],
+                                         "settings": {"opencode_executable": body["executable"]}})
+                if "plan" in body:
+                    StandingPlan(body["plan"])
+                    project.update(approved_readonly_plan=body["plan"], publish_readonly=True)
+                if body.get("publish_worker_answer") is True:
+                    project["publish_worker_answer"] = True
+                if "code_policy" in body:
+                    policy = body["code_policy"]
+                    if not isinstance(policy, dict) or set(policy) != {"paths", "checks"}:
+                        raise ValueError("Code publication policy requires paths and checks arrays.")
+                    paths, checks = policy["paths"], policy["checks"]
+                    if not isinstance(paths, list) or not paths or any(
+                            not isinstance(path, str) or _safe_path(path) != path
+                            or ".git" in path.casefold().split("/") or path.split("/")[0] == "exchange"
+                            for path in paths):
+                        raise ValueError("Approve exact project file paths outside Git and the evidence folder.")
+                    if not isinstance(checks, list) or any(not isinstance(command, list) or not command
+                            or any(not isinstance(arg, str) or not arg for arg in command) for command in checks):
+                        raise ValueError("Enter approved checks as arrays of command arguments.")
+                    project.update(publish_changes=True, approved_code_paths=paths, approved_checks=checks)
+                if "memory" in body:
+                    if not isinstance(body["memory"], dict):
+                        raise ValueError("Project memory must be a JSON object.")
+                    project["project_memory"] = body["memory"]
+                with desktop_lock(config.with_suffix(".setup.lock")):
+                    settings = json.loads(config.read_text(encoding="utf-8-sig"))
+                    if any(p["id"] == key or p["conversation_url"] == body["conversation_url"]
+                           or (config.parent / p["checkout"]).resolve() == checkout.resolve()
+                           for p in settings["projects"]):
+                        raise ValueError("Project ID, conversation and checkout must be unique.")
+                    router = ReviewRouter(root / "reviews.sqlite3")
+                    router.register(key, project["name"], repository, project["conversation_url"], reader.source)
+                    settings["projects"].append(project)
+                    atomic_write_json(config, settings)
+                return {"project": key}
+            key = body["project"]
+            project = next((row for row in settings["projects"] if row["id"] == key), None)
+            if project is None:
+                raise ValueError("Project is not configured.")
+            router = ReviewRouter(root / "reviews.sqlite3")
+            if self.path == "/api/handover/retry":
+                router.retry_handover(key)
+            else:
+                HandoverService(root, router).prepare(project, body["conversation_url"])
+            return {"project": key}
 
         def _send(self, status, mime, body):
             self.send_response(status)

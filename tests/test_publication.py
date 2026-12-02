@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -30,6 +31,7 @@ class PublicationTests(unittest.TestCase):
             git(checkout, "add", "README.md")
             git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "Initial")
             baseline = git(checkout, "rev-parse", "HEAD")
+            git(checkout, "remote", "add", "origin", "https://github.com/sandbox/demo.git")
             git(checkout, "config", f"url.{remote.as_uri()}.insteadOf", "https://github.com/sandbox/demo.git")
             git(checkout, "push", "https://github.com/sandbox/demo.git", "HEAD:refs/heads/pilot")
             router = ReviewRouter(root / "reviews.sqlite3")
@@ -90,3 +92,20 @@ class PublicationTests(unittest.TestCase):
             answer_path.write_bytes(b"unverified replacement")
             with self.assertRaisesRegex(ValueError, "does not match"):
                 publish_readonly(*third, "exchange", router, PublishedRef(), include_answer=True)
+
+            fourth = completed("JOB-4")
+            (checkout / "README.md").write_text("approved update\n", encoding="utf-8")
+            command = ((sys.executable, "-c", "from pathlib import Path; assert 'approved' in Path('README.md').read_text()"),)
+            with self.assertRaisesRegex(ValueError, "unapproved"):
+                publish_readonly(*fourth, "exchange", router, PublishedRef(), approved_paths=("other.txt",))
+            code_review = publish_readonly(*fourth, "exchange", router, PublishedRef(),
+                                           approved_paths=("README.md",), checks=command)
+            self.assertEqual(git(remote, "show", f"{code_review.evidence_commit}:README.md"), "approved update")
+            status = json.loads(git(remote, "show",
+                                    f"{code_review.evidence_commit}:exchange/tasks/JOB-4/status.json"))
+            self.assertEqual(git(checkout, "rev-parse", "HEAD"), status["commit_after"])
+            self.assertEqual(git(checkout, "status", "--porcelain"), "")
+            self.assertIn("locally approved checks",
+                          git(remote, "show", f"{code_review.evidence_commit}:exchange/tasks/JOB-4/test_results.md"))
+            self.assertEqual(publish_readonly(*fourth, "exchange", router, PublishedRef(),
+                                             approved_paths=("README.md",), checks=command), code_review)

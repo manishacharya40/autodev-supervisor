@@ -119,6 +119,10 @@ CREATE TABLE IF NOT EXISTS stop_requests (
     project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
     generation INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS standing_plans (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+    digest TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reviews (
     sequence INTEGER PRIMARY KEY,
     request_id TEXT NOT NULL UNIQUE,
@@ -149,6 +153,13 @@ CREATE TABLE IF NOT EXISTS handovers (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_handover_per_project
     ON handovers(project_id) WHERE activated_at IS NULL;
+CREATE TABLE IF NOT EXISTS handover_deliveries (
+    project_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY(project_id, generation),
+    FOREIGN KEY(project_id, generation) REFERENCES handovers(project_id, generation)
+);
 CREATE TABLE IF NOT EXISTS events (
     sequence INTEGER PRIMARY KEY,
     recorded_at TEXT NOT NULL,
@@ -360,6 +371,58 @@ class ReviewRouter:
                        (row["conversation_url"], row["generation"], row["project_id"]))
 
     @staticmethod
+    def _handover(row: sqlite3.Row) -> Handover:
+        return Handover(*(row[key] for key in ("project_id", "generation", "conversation_url",
+                                               "snapshot_digest", "challenge", "receipt_source")))
+
+    def claim_handover(self) -> Handover | None:
+        """Called with the desktop lock held."""
+        with self.transaction() as db:
+            db.execute("UPDATE handover_deliveries SET state='uncertain' WHERE state='sending'")
+            row = db.execute("""
+                SELECT h.* FROM handovers h LEFT JOIN handover_deliveries d USING(project_id, generation)
+                WHERE h.activated_at IS NULL AND d.state IS NULL ORDER BY h.project_id LIMIT 1
+            """).fetchone()
+            if row is None:
+                return None
+            db.execute("INSERT INTO handover_deliveries VALUES (?, ?, 'sending')",
+                       (row["project_id"], row["generation"]))
+            return self._handover(row)
+
+    def finish_handover_send(self, handover: Handover, outcome: Delivery) -> None:
+        with self.transaction() as db:
+            db.execute("UPDATE handover_deliveries SET state=? WHERE project_id=? AND generation=? AND state='sending'",
+                       (outcome.value, handover.project_id, handover.next_generation))
+
+    def retry_handover(self, project: str) -> None:
+        with self.transaction() as db:
+            changed = db.execute("""
+                DELETE FROM handover_deliveries
+                WHERE project_id=? AND state='blocked' AND generation IN (
+                    SELECT generation FROM handovers WHERE project_id=? AND activated_at IS NULL
+                )
+            """, (project, project)).rowcount
+            if not changed:
+                raise ValueError("Only a verified pre-send handover block can be retried")
+
+    def awaiting_handovers(self) -> list[Handover]:
+        with closing(sqlite3.connect(self.database)) as db:
+            db.row_factory = sqlite3.Row
+            return [self._handover(row) for row in db.execute("""
+                SELECT h.* FROM handovers h JOIN handover_deliveries d USING(project_id,generation)
+                WHERE h.activated_at IS NULL AND d.state IN ('submitted','uncertain')
+            """)]
+
+    def has_conversation_binding(self, project: str, url: str) -> bool:
+        _, identifier = conversation_identity(url)
+        with closing(sqlite3.connect(self.database)) as db:
+            return db.execute("""
+                SELECT 1 FROM projects WHERE project_id=? AND conversation_url=?
+                UNION ALL
+                SELECT 1 FROM handovers WHERE project_id=? AND outgoing_id=? AND activated_at IS NOT NULL
+            """, (project, url, project, identifier)).fetchone() is not None
+
+    @staticmethod
     def _check_unused_conversation(db: sqlite3.Connection, identifier: str) -> None:
         exists = db.execute("""
             SELECT conversation_id FROM projects WHERE conversation_id=?
@@ -383,6 +446,30 @@ class ReviewRouter:
             if row is None:
                 raise ValueError("Unknown review request")
             return row[0]
+
+    def register_standing_plan(self, project_id: str, digest: str) -> None:
+        with self.transaction() as db:
+            db.execute("INSERT OR IGNORE INTO standing_plans VALUES (?, ?)", (project_id, digest))
+            row = db.execute("SELECT digest FROM standing_plans WHERE project_id=?", (project_id,)).fetchone()
+            if row["digest"] != digest:
+                raise ValueError("The standing plan changed after it was approved")
+
+    def dispatch_snapshot(self, project_id: str) -> tuple[ProjectMode, bool, dict]:
+        with closing(sqlite3.connect(self.database)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            enabled = db.execute(
+                """SELECT p.paused, EXISTS (SELECT 1 FROM handovers h WHERE h.project_id=p.project_id
+                           AND h.activated_at IS NULL) AS handover FROM projects p WHERE p.project_id=?""",
+                (project_id,),
+            ).fetchone()
+            if enabled is None:
+                raise ValueError("Unknown standing-plan project")
+            reviews = {row["task_id"]: row for row in db.execute(
+                """SELECT task_id, state, verdict, evidence_commit, receipt_id, generation
+                   FROM reviews WHERE project_id=? ORDER BY sequence""", (project_id,),
+            )}
+        return ProjectMode(enabled["paused"]), bool(enabled["handover"]), reviews
 
     def status(self) -> list[dict]:
         with closing(sqlite3.connect(self.database)) as db:

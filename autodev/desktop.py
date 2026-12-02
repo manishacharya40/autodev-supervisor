@@ -44,6 +44,9 @@ class WindowsDesktop:
     def submit(self, review: Review) -> Delivery:
         return self._invoke(review.conversation_url, self.prompt_for(review), inspect=False)
 
+    def send_text(self, conversation_url: str, prompt: str) -> Delivery:
+        return self._invoke(conversation_url, prompt, inspect=False)
+
     def test_send(self, conversation_url: str) -> Delivery:
         prompt = "AutoDev Supervisor test. Reply with AUTODEV OK. Use no tools and take no other action."
         return self._invoke(conversation_url, prompt, inspect=False)

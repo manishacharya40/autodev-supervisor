@@ -15,8 +15,60 @@
       <p id="updated" role="status"></p>
     </div>
     <nav id="global-controls" class="controls" aria-label="All project controls" hidden></nav>
+    <nav class="controls project-actions" aria-label="Project setup">
+      <button type="button" id="add-project">Add project</button>
+      <button type="button" id="export-projects">Export projects</button>
+      <button type="button" id="import-projects">Import projects</button>
+      <button type="button" id="check-setup">Check setup</button>
+      <button type="button" id="resource-settings">Resources</button>
+      <input type="file" id="import-file" accept=".zip" hidden>
+    </nav>
     <p id="control-status" role="status"></p>
+    <p id="service-status" class="meta" role="status"></p>
     <div class="board" id="board" aria-label="Projects"></div>
+    <dialog id="project-dialog">
+      <form id="project-form" class="setup-form">
+        <h2>Add a project</h2>
+        <label>Name<input name="name" required></label>
+        <label>Project ID<input name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"></label>
+        <label>Local checkout folder<input name="checkout" required></label>
+        <label>GitHub owner/repository<input name="repository" required></label>
+        <label>Development branch<input name="branch" value="development" required></label>
+        <label>ChatGPT conversation URL<input type="url" name="conversation_url" required></label>
+        <label>Receipt repository<input name="receipt_repository" required></label>
+        <label>Receipt issue number<input type="number" name="receipt_issue" min="1" required></label>
+        <label>Verified GitHub author ID<input type="number" name="receipt_author" min="1" required></label>
+        <label>Verified GitHub app ID<input type="number" name="receipt_app" min="1" required></label>
+        <label>OpenCode executable path<input name="executable" required></label>
+        <label>Provider<input name="provider" value="opencode" required></label>
+        <label>Credential profile<input name="credential_profile" value="local-open-code" required></label>
+        <label>Approved plan JSON<textarea name="plan" rows="4" placeholder="Optional"></textarea></label>
+        <label class="check-row"><input type="checkbox" name="publish_worker_answer"> Include approved worker answers in GitHub evidence</label>
+        <label>Project record JSON<textarea name="memory" rows="3" placeholder="Requirements, decisions and approvals"></textarea></label>
+        <label>Code publication policy JSON<textarea name="code_policy" rows="3" placeholder="Optional exact paths and approved checks"></textarea></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save project</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="handover-dialog">
+      <form id="handover-form" class="setup-form">
+        <h2>Change supervisor</h2>
+        <input type="hidden" name="project">
+        <label>New conversation URL in the same ChatGPT project<input name="conversation_url" type="url" required></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Prepare handover</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="resource-dialog">
+      <form class="setup-form">
+        <h2>Worker resources</h2>
+        <label>Maximum simultaneous workers<input type="number" name="max_workers" min="1" max="16" required></label>
+        <label>Minimum free disk space, MB<input type="number" name="min_free_disk_mb" min="0" required></label>
+        <label>Minimum free memory, MB<input type="number" name="min_free_memory_mb" min="0" required></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save limits</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
   </main>
 </body>
 </html>

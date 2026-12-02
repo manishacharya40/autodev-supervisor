@@ -7,6 +7,9 @@ library.
 
 ## Run the prototype
 
+The [Windows release guide](docs/windows-release.md) documents the installer,
+dashboard, standing policy, project transfer, and held acceptance tests.
+
 ```text
 python -m autodev.sandbox
 python -m unittest discover -s tests -v
@@ -67,11 +70,10 @@ flight after a desktop interaction completes. Test session loss, an uncertain
 send, and a handover with a stale response. Require three correctly routed live
 reviews before enabling dispatch.
 
-The build includes a candidate native Windows adapter, a constrained OpenCode
-launcher, and a terminal and dashboard operator interfaces. The actual ChatGPT desktop and
-real OpenCode providers still need acceptance. A dashboard, installer,
-release updater, publication of code changes, and automatic next-task
-assignment remain outside this pilot build.
+The build includes the verified native Windows review adapter, OpenCode
+worker, local dashboard, bounded standing-plan dispatch, code publication,
+and a versioned Windows installer. The combined multi-project, code-change
+and clean-install paths still need Windows acceptance.
 
 ## GitHub evidence and receipts
 

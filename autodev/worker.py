@@ -14,7 +14,9 @@ from typing import Iterable
 from urllib.parse import urlsplit
 
 from . import model_failover as upstream
+from .github import TransientGitHubError
 from .opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
+from .process_identity import process_identity
 from .routing import ProjectMode, REPOSITORY, TASK, desktop_lock
 
 
@@ -97,11 +99,12 @@ def _origin_repository(url: str) -> str:
     raise ValueError("Pilot checkout must use a GitHub origin")
 
 
-def _git(path: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(path), *args], capture_output=True, text=True,
+def _git(path: Path, *args: str, strip: bool = True) -> str:
+    output = subprocess.run(
+        ["git", "-C", str(path), *args], capture_output=True, encoding="utf-8",
         timeout=10, check=True,
-    ).stdout.strip()
+    ).stdout
+    return output.strip() if strip else output
 
 
 def _check_checkout(task: WorkerTask, state: Path) -> Path:
@@ -168,7 +171,28 @@ class WorkerRunner:
                         publish: Callable[[WorkerTask, Path], None]) -> WorkerResult:
         if self.mode(task.project_id) != ProjectMode.RUNNING:
             return WorkerResult(task, "publication_wait", model, "project_not_running")
-        publish(task, folder)
+        retry_path = folder / "publication_retry.json"
+        attempts = 0
+        if retry_path.is_file():
+            retry = json.loads(retry_path.read_text(encoding="utf-8"))
+            attempts = retry["attempts"]
+            if retry["retry_at"] is None:
+                return WorkerResult(task, "blocked", model, "publication_retries_exhausted")
+            if retry["retry_at"] > time.time():
+                return WorkerResult(task, "publication_wait", model, retry["reason"], retry["retry_at"])
+        try:
+            publish(task, folder)
+        except TransientGitHubError as exc:
+            attempts += 1
+            retry_at = time.time() + 5 * 2 ** (attempts - 1) if attempts <= 3 else None
+            upstream.atomic_write_json(retry_path, {"attempts": attempts, "retry_at": retry_at, "reason": str(exc)})
+            return WorkerResult(task, "publication_wait" if retry_at else "blocked", model,
+                                str(exc) if retry_at else "publication_retries_exhausted", retry_at)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+            upstream.atomic_write_json(folder / "publication_phase.json",
+                                       {"state": "blocked", "observed_at": upstream.utc_now()})
+            raise
+        retry_path.unlink(missing_ok=True)
         return WorkerResult(task, "review_queued", model)
 
     def _execute(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path) -> WorkerResult:
@@ -177,8 +201,21 @@ class WorkerRunner:
             old = json.loads(checkpoint.read_text(encoding="utf-8"))
         except FileNotFoundError:
             old = None
-        if old is not None and (type(old) is not dict or old.get("status") not in {"provider_wait", "switching_models"}):
-            raise ValueError("Task already ran or needs crash reconciliation")
+        recoveries = 0
+        if old is not None:
+            if type(old) is not dict:
+                raise ValueError("Task already ran or needs crash reconciliation")
+            recoveries = old.get("crash_recoveries", 0)
+            if old.get("status") not in {"provider_wait", "switching_models"}:
+                owned = old.get("worker_process") or {}
+                state, fingerprint = process_identity(owned.get("pid"))
+                if not (old.get("status") == "running" and models.settings.get("opencode_readonly") is True
+                        and owned.get("identity") and recoveries < 2
+                        and old.get("stop_generation") == self.stop_generation(task.project_id)
+                        and (state == "gone" or (state == "live" and fingerprint != owned["identity"]))
+                        and not _git(path, "status", "--porcelain")):
+                    raise ValueError("Task already ran or needs crash reconciliation")
+                recoveries += 1
         head = _git(path, "rev-parse", "HEAD")
         identity = {"project": task.project_id, "task": task.task_id, "checkout": str(path), "baseline": head,
                     "repository": task.repository.lower(), "branch": task.branch, "objective": task.objective}
@@ -191,6 +228,8 @@ class WorkerRunner:
         elapsed = old.get("worker_seconds", 0.0) if old else 0.0
         switches = list(old.get("model_failures", [])) if old else []
         tried = set(old.get("sweep_tried", [])) if old and old["status"] == "switching_models" else set()
+        owned = None
+        generation = None
 
         def save(state: str, model: str | None, reason: str | None = None,
                  retry_at: float | None = None) -> WorkerResult:
@@ -199,10 +238,14 @@ class WorkerRunner:
                 "reason": reason, "retry_at": retry_at, "updated_at": upstream.utc_now(),
                 "started_at": started_at, "worker_seconds": elapsed, "model_failures": switches,
                 "sweep_tried": sorted(tried),
+                "crash_recoveries": recoveries,
             }
             answer = folder / WORKER_ANSWER
             if state == "succeeded" and models.settings.get("capture_worker_answer") is True and answer.is_file():
                 record["worker_answer_sha256"] = hashlib.sha256(answer.read_bytes()).hexdigest()
+            if state == "running" and owned:
+                record["worker_process"] = owned
+                record["stop_generation"] = generation
             upstream.atomic_write_json(checkpoint, record)
             return WorkerResult(task, state, model, reason, retry_at)
 
@@ -238,12 +281,14 @@ class WorkerRunner:
             save("starting", model_id)
             run_started = None
 
-            def mark_running():
-                nonlocal started_at, run_started
+            def mark_running(pid):
+                nonlocal started_at, run_started, owned
                 started_at = started_at or upstream.utc_now()
                 first_heartbeat = run_started is None
                 if run_started is None:
                     run_started = time.monotonic()
+                    _, fingerprint = process_identity(pid)
+                    owned = {"pid": pid, "identity": fingerprint}
                 save("running", model_id)
                 if first_heartbeat and self.on_worker_start:
                     self.on_worker_start(task, model_id)
@@ -278,7 +323,7 @@ class WorkerRunner:
             save("switching_models", model_id, failure.kind)
 
     def _run(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
-             model: str, resumed: bool, generation: int, on_start: Callable[[], None]):
+             model: str, resumed: bool, generation: int, on_start: Callable[[int], None]):
         # Permission configuration helps constrain OpenCode. The pilot is scoped
         # to operator-approved sandbox worktrees; this is not an OS sandbox.
         edit_permission = "deny" if models.settings.get("opencode_readonly") is True else "allow"
@@ -331,7 +376,7 @@ class WorkerRunner:
                             process.wait()
 
                 try:
-                    on_start()
+                    on_start(process.pid)
                     next_heartbeat = time.monotonic() + 5
                     while process.poll() is None:
                         if (self.mode(task.project_id) == ProjectMode.STOPPED
@@ -346,7 +391,7 @@ class WorkerRunner:
                         if remaining <= 0:
                             raise subprocess.TimeoutExpired(command, self.timeout)
                         if now >= next_heartbeat:
-                            on_start()
+                            on_start(process.pid)
                             next_heartbeat = now + 5
                         try:
                             process.wait(timeout=min(0.4, remaining))

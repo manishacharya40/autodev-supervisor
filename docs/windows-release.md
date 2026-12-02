@@ -1,0 +1,99 @@
+# AutoDev Supervisor Windows release candidate
+
+## Installer and runtime
+
+The x64 Windows installer installs per user and includes an embeddable Python
+3.13 runtime. It adds desktop and Start menu shortcuts and starts a local
+control center bound to loopback. Git, the GitHub CLI, OpenCode, and the native
+ChatGPT desktop app are separate prerequisites. Use the control center's
+setup check to verify the local tools, GitHub sign-in, and registered ChatGPT
+conversation. The installation requires no new model subscription.
+
+The default installation is under `%LOCALAPPDATA%\AutoDevSupervisor`.
+Application versions live in `versions` and state lives separately in
+`data`. A new version becomes active on the next launch. The Start menu
+rollback command selects the previous version after AutoDev closes. Uninstall
+removes the installed application while retaining the project state.
+
+The installer can be reproduced with NSIS and the pinned upstream Python
+runtime. The build verifies its SHA-256 against the expected digest.
+
+```powershell
+python installer\build.py --release 0.1.0-rc1 --output AutoDev-Setup.exe
+```
+
+The candidate executable is unsigned. Native installation, update, rollback,
+and removal have separate Windows acceptance criteria below.
+
+## Project setup and standing policy
+
+Use an isolated checkout and branch per project. Choose the GitHub receipt issue
+and the author and app IDs verified by the registration preflight. Enter the
+exact private ChatGPT conversation URL. AutoDev verifies that route before
+submitting an instruction. ChatGPT Desktop and GitHub sign-in remain separate
+local authentication steps.
+
+The approved plan is optional. The first entry starts the plan and each
+verified receipt selects the next configured entry. A rejection can route to
+a later pre-approved correction. A withhold stops that project's plan and
+records the blocker. An approved plan cannot silently be replaced in an
+existing state database.
+
+```json
+[
+  {"task_id": "README-1", "objective": "Report the heading from README.md.", "on_pass": "LICENSE-1", "on_reject": "README-CORRECT"},
+  {"task_id": "README-CORRECT", "objective": "Read README.md and report the exact heading text.", "on_pass": "LICENSE-1"},
+  {"task_id": "LICENSE-1", "objective": "Report the first line of LICENSE."}
+]
+```
+
+For a task that may publish code, list exact `publish_paths` in that task
+and approve those same paths in the project's code publication policy.
+Provide checks as command argument arrays. AutoDev checks the file scope
+before and after running the commands, builds an immutable code commit and
+evidence commit, and uses a normal fast-forward push. A staged user change,
+an out-of-scope path, a failed check, or an unexpected branch change stops
+publication. Live code publication still requires Windows acceptance.
+
+Set worker limits in **Resources**. Each project has independent state.
+The supervisor checks memory and storage floors at worker admission and
+keeps ChatGPT desktop submissions serialized while receipt polling continues
+independently.
+
+## Handover and backups
+
+Use **Change supervisor** with an existing conversation inside the same
+ChatGPT project. AutoDev sends a hash-bound project record containing
+requirements, decisions, the approved plan, and GitHub review references.
+The receiving supervisor must post a matching acknowledgment through the
+registered GitHub connector before future reviews switch to the new route.
+The app preserves prior verdicts and rejects stale and untrusted responses.
+Creating a new ChatGPT conversation, detecting a context limit automatically,
+and retrieving all historical ChatGPT messages remain platform limitations.
+
+Export includes the project configuration, a SQLite backup, worker
+checkpoints, model cooldowns, and handover records. It excludes raw worker
+logs and environment overrides. Restore into an empty installation, sign in
+to the same services, then restore a missing checkout from GitHub. GitHub
+provides published commits. Unpublished worktree edits and unpublished Git
+objects still need the original checkout. Imported backups contain private
+project details and should be kept with the project's other private records.
+
+## Held Windows acceptance
+
+The following requests are prepared for a later Windows session. No checks
+in this section have been run against the existing ATM Pro installation.
+
+| Check | Acceptance evidence |
+| --- | --- |
+| Clean install and setup | Install per user. Launch from the shortcut with the bundled runtime. Verify tool detection, guided sign-in, and GitHub and ChatGPT connectivity from the GUI. |
+| Three concurrent projects | Three disposable repositories, worktrees and verified conversations. Start three approved plans, observe worker overlap within the configured limit, and match each receipt to its own project and pinned evidence commit. |
+| Independent failure and progress | Withhold one review, disconnect one worker or provider, and verify another project can publish and advance. Record cause, next retry and actual worker overlap. |
+| Standing dispatch and code publishing | Record a pass and an approved correction sequence. Verify allowed file changes, test status, diffs, GitHub commit and successor dispatch. Reject an unlisted change without pushing it. |
+| Recovery and controls | Verify Pause, Resume, Stop and restart separately. Interrupt the publisher before and after a push and verify recovery without a duplicate receipt. Test a clean read-only crash and a dirty interrupted task that requires reconciliation. |
+| Handover | Keep an old conversation and an already-created replacement within the same ChatGPT project. Verify transfer, genuine acknowledgment, preserved approvals, and rejection of the old generation. |
+| Transfer, update and rollback | Export verified state, import on a clean machine, restore a published checkout, and resume from saved history. Install a second version and roll back while checking that state stays intact. |
+
+Linux tests and simulations do not establish Windows installer behavior,
+live multi-chat selection, provider availability, or actual acceptance of
+code changes.
