@@ -91,6 +91,22 @@ class WorkerTests(unittest.TestCase):
         models.select.assert_not_called()
         self.assertFalse((self.root / "state/waiting/TASK-1/stdout.log").exists())
 
+    def test_publication_failure_can_resume_without_running_opencode_twice(self):
+        task, models = self.setup_task("publish")
+        publisher = Mock(side_effect=[OSError("Publication interrupted"), None])
+        first = self.runner.run_batch([(task, models)], max_workers=1, publishers={"publish": publisher})
+        self.assertEqual(first[0].status, "blocked")
+        folder = self.root / "state/publish/TASK-1"
+        checkpoint = json.loads((folder / "checkpoint.json").read_text())
+        self.assertEqual(checkpoint["status"], "succeeded")
+
+        restarted = WorkerRunner(self.root / "state")
+        second = restarted.run_batch([(task, models)], max_workers=1, publishers={"publish": publisher})
+        self.assertEqual(second[0].status, "review_queued")
+        models.select.assert_called_once()
+        self.assertEqual([call.args for call in publisher.call_args_list], [(task, folder), (task, folder)])
+        self.assertEqual(len((folder / "stdout.log").read_text().splitlines()), 1)
+
 
     def test_stop_then_immediate_start_still_interrupts_the_owned_worker(self):
         task, models = self.setup_task("stoppable", "wait-for-stop")

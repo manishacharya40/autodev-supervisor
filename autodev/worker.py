@@ -84,7 +84,8 @@ class WorkerRunner:
         self.mode = mode
         self.stop_generation = stop_generation
 
-    def execute(self, task: WorkerTask, models: OpenCodeModels) -> WorkerResult:
+    def execute(self, task: WorkerTask, models: OpenCodeModels, *,
+                publish: Callable[[WorkerTask, Path], None] | None = None) -> WorkerResult:
         if not TASK.fullmatch(task.project_id) or not TASK.fullmatch(task.task_id):
             raise ValueError("Invalid project or task ID")
         path = _check_checkout(task, self.state_dir)
@@ -95,7 +96,22 @@ class WorkerRunner:
         lock_dir = self.state_dir / "checkout-locks"
         lock_dir.mkdir(exist_ok=True)
         with desktop_lock(project / "worker.lock"), desktop_lock(lock_dir / f"{checkout_key}.lock"):
-            return self._execute(task, models, path, folder)
+            checkpoint = folder / "checkpoint.json"
+            if publish and checkpoint.is_file():
+                previous = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if previous.get("status") == "succeeded":
+                    return self._publish_result(task, folder, previous["model"], publish)
+            result = self._execute(task, models, path, folder)
+            if publish and result.status == "succeeded":
+                return self._publish_result(task, folder, result.model, publish)
+            return result
+
+    def _publish_result(self, task: WorkerTask, folder: Path, model: str | None,
+                        publish: Callable[[WorkerTask, Path], None]) -> WorkerResult:
+        if self.mode(task.project_id) != ProjectMode.RUNNING:
+            return WorkerResult(task, "publication_wait", model, "project_not_running")
+        publish(task, folder)
+        return WorkerResult(task, "review_queued", model)
 
     def _execute(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path) -> WorkerResult:
         checkpoint = folder / "checkpoint.json"
@@ -149,7 +165,8 @@ class WorkerRunner:
             def mark_running():
                 nonlocal started_at, run_started
                 started_at = started_at or upstream.utc_now()
-                run_started = time.monotonic()
+                if run_started is None:
+                    run_started = time.monotonic()
                 save("running", model_id)
 
             def finish_runtime():
@@ -199,13 +216,18 @@ class WorkerRunner:
             with subprocess.Popen(command, cwd=path, env=env, stdout=stdout, stderr=stderr) as process:
                 try:
                     on_start()
+                    next_heartbeat = time.monotonic() + 5
                     while process.poll() is None:
                         if (self.mode(task.project_id) == ProjectMode.STOPPED
                                 or self.stop_generation(task.project_id) != generation):
                             raise OperatorStopped
-                        remaining = deadline - time.monotonic()
+                        now = time.monotonic()
+                        remaining = deadline - now
                         if remaining <= 0:
                             raise subprocess.TimeoutExpired(command, self.timeout)
+                        if now >= next_heartbeat:
+                            on_start()
+                            next_heartbeat = now + 5
                         try:
                             process.wait(timeout=min(0.4, remaining))
                         except subprocess.TimeoutExpired:
@@ -230,7 +252,8 @@ class WorkerRunner:
             return exit_code, scanner.finish()
 
     def run_batch(self, tasks: Iterable[tuple[WorkerTask, OpenCodeModels]],
-                  *, max_workers: int) -> list[WorkerResult]:
+                  *, max_workers: int,
+                  publishers: dict[str, Callable[[WorkerTask, Path], None]] | None = None) -> list[WorkerResult]:
         if not 1 <= max_workers <= 16:
             raise ValueError("Worker limit must be between 1 and 16")
         entries = list(tasks)
@@ -240,6 +263,8 @@ class WorkerRunner:
             raise ValueError("A batch must have at most one worker per project and checkout")
         def execute_one(task: WorkerTask, models: OpenCodeModels) -> WorkerResult:
             try:
+                if publishers and task.project_id in publishers:
+                    return self.execute(task, models, publish=publishers[task.project_id])
                 return self.execute(task, models)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 return WorkerResult(task, "blocked", None, str(exc))

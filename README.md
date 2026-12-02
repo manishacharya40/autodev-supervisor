@@ -70,8 +70,8 @@ reviews before enabling dispatch.
 The build includes a candidate native Windows adapter, a constrained OpenCode
 launcher, and a terminal and dashboard operator interfaces. The actual ChatGPT desktop and
 real OpenCode providers still need acceptance. A dashboard, installer,
-release updater, and autonomous publication and next-task assignment are
-outside this pilot build.
+release updater, publication of code changes, and automatic next-task
+assignment remain outside this pilot build.
 
 ## GitHub evidence and receipts
 
@@ -151,6 +151,16 @@ pilot. Use only disposable, trusted sandbox worktrees and configuration.
 The pilot does not commit or push worker changes. This is not an OS security
 sandbox. Use Ctrl+C to stop the review loop. Pausing a project prevents new
 review submissions and excludes it from newly prepared worker batches.
+
+For an authorized read-only sandbox job, set `publish_readonly` to `true` in
+both the project and job configuration. Use a dedicated GitHub development
+branch and a clean checkout. On OpenCode success AutoDev creates and pushes
+an evidence-only commit, verifies the published commit, and queues it for
+the review watcher. It stops if project files changed. The evidence contains
+the trusted objective and worker execution metadata. Raw worker logs stay in
+the local state directory and no independent test execution is claimed.
+Rerunning the same batch after an interrupted handoff resumes the saved
+publication. GitHub acceptance of a live automatic publication is pending.
 
 ## Local control center
 

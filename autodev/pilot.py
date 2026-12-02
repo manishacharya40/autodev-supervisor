@@ -12,6 +12,7 @@ import time
 from .desktop import WindowsDesktop
 from .github import Evidence, GitHubReader, IssueReceiptReader
 from .opencode_models import OpenCodeModels
+from .publication import publish_readonly
 from .routing import ReviewRouter, desktop_lock
 from .worker import WorkerRunner, WorkerTask
 
@@ -113,6 +114,7 @@ class Pilot:
         jobs = json.loads(queue.read_text(encoding="utf-8-sig"))
         batch = []
         skipped = []
+        publishers = {}
         registered = {row["project_id"]: row for row in self.router.status()}
         for job in jobs:
             key = job["project_id"]
@@ -127,10 +129,14 @@ class Pilot:
             models = OpenCodeModels(self.root / "model-health", config["provider"],
                                     config["credential_profile"], config["settings"])
             batch.append((task, models))
+            if project.get("publish_readonly") is True and job.get("publish_readonly") is True:
+                def publish(completed, folder, root=project["evidence_root"]):
+                    publish_readonly(completed, folder, root, self.router, self.github)
+                publishers[key] = publish
         with desktop_lock(self.root / "worker-batch.lock"):
             runner = WorkerRunner(self.root / "workers", mode=self.router.project_mode,
                                   stop_generation=self.router.stop_generation)
-            results = runner.run_batch(batch, max_workers=max_workers)
+            results = runner.run_batch(batch, max_workers=max_workers, publishers=publishers)
         return skipped + [{"project": r.task.project_id, "task": r.task.task_id, "status": r.status,
                            "model": r.model, "reason": r.reason, "retry_at": r.retry_at} for r in results]
 

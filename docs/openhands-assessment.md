@@ -30,7 +30,19 @@ The upstream repositories are active and MIT-licensed. At inspection, the latest
 
 ## Verification boundaries
 
+The OpenHands dispatcher claims eligible rows subject to capacity before
+starting work. The SDK event store assigns durable identity and rejects
+duplicate events. AutoDev's read-only publisher builds on its existing
+SQLite reservations. It stores the evidence commit before push, so a
+restart between push and enqueue preserves the original commit.
+[Dispatcher source](https://github.com/OpenHands/automation/blob/add596b601cb7f4f8c0fb0b9e4c43d51b29fa209/openhands/automation/dispatcher.py) · [Event store source](https://github.com/OpenHands/software-agent-sdk/blob/f57204b8af4e881de493d813cb6a389ab9609e57/openhands-sdk/openhands/sdk/conversation/event_store.py)
+
+The OpenHands watchdog checks actual execution before marking a run stale.
+AutoDev now refreshes worker checkpoints every five seconds while the worker
+is running. An independent recovery watchdog still needs implementation.
+[Watchdog source](https://github.com/OpenHands/automation/blob/add596b601cb7f4f8c0fb0b9e4c43d51b29fa209/openhands/automation/watchdog.py)
+
 - The live Windows sandbox verified one ChatGPT send and one authenticated GitHub review receipt. It used synthetic evidence and a single selected conversation.
 - The live Linux Agent Server contract verified two independent workspace conversation reads and rejection of unavailable conversation or credential references. It made no model calls. The existing AutoDev Canvas adapter is read-only.
 - The review loop allows ready submissions while GitHub receipt retrieval is pending. A regression test uses two queued projects and a deliberately blocked receipt poll.
-- OpenCode over ACP, live three-project Windows scheduling, automatic evidence publication, next-task dispatch, and the Windows installer require further implementation or acceptance. Upstream webhook and OpenHands reviewer capabilities provide no evidence of event activation for an existing ChatGPT desktop conversation.
+- The read-only evidence pipeline was exercised using real local Git commits and pushes with simulated GitHub branch reads. Live publication, code-change publication, OpenCode over ACP, three-project Windows scheduling, next-task dispatch, and the Windows installer require further implementation or acceptance. Upstream webhook and OpenHands reviewer capabilities provide no evidence of event activation for an existing ChatGPT desktop conversation.
