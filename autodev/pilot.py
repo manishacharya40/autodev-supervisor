@@ -126,12 +126,17 @@ class Pilot:
             task = WorkerTask(key, job["task_id"], self.checkouts[key], project["repository"],
                               project["branch"], job["objective"])
             config = project["opencode"]
+            publish_evidence = project.get("publish_readonly") is True and job.get("publish_readonly") is True
+            include_answer = (publish_evidence and project.get("publish_worker_answer") is True
+                              and job.get("publish_worker_answer") is True)
             models = OpenCodeModels(self.root / "model-health", config["provider"],
-                                    config["credential_profile"], config["settings"])
+                                    config["credential_profile"],
+                                    {**config["settings"], "capture_worker_answer": include_answer,
+                                     "opencode_readonly": publish_evidence})
             batch.append((task, models))
-            if project.get("publish_readonly") is True and job.get("publish_readonly") is True:
-                def publish(completed, folder, root=project["evidence_root"]):
-                    publish_readonly(completed, folder, root, self.router, self.github)
+            if publish_evidence:
+                def publish(completed, folder, root=project["evidence_root"], answer=include_answer):
+                    publish_readonly(completed, folder, root, self.router, self.github, include_answer=answer)
                 publishers[key] = publish
         with desktop_lock(self.root / "worker-batch.lock"):
             runner = WorkerRunner(self.root / "workers", mode=self.router.project_mode,

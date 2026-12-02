@@ -108,7 +108,10 @@ def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
     })
     settings = {"opencode_executable": str(find_opencode(fixture)), "opencode_environment": environment,
-                "opencode_diagnostics": True, "model_denylist": fixture.get("exclude_test_models", [])}
+                "opencode_diagnostics": True, "opencode_readonly": True,
+                "model_denylist": fixture.get("exclude_test_models", [])}
+    include_answer = fixture.get("publish_worker_answer") is True
+    settings["capture_worker_answer"] = include_answer
     models = OpenCodeModels(root / "model-health", "opencode", "sandbox-local", settings)
     task = WorkerTask(project, fixture["task"], checkout, fixture["repository"], fixture["branch"], fixture["objective"])
     runner = WorkerRunner(root / "workers", timeout=300, mode=router.project_mode,
@@ -119,7 +122,8 @@ def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
     def publish(completed, folder):
         nonlocal review
         print("OpenCode finished. Publishing the read-only evidence.", flush=True)
-        review = publish_readonly(completed, folder, fixture["evidence_root"], router, github)
+        review = publish_readonly(completed, folder, fixture["evidence_root"], router, github,
+                                  include_answer=include_answer)
 
     print("Checking OpenCode for a verified free model.", flush=True)
     max_retries = 3

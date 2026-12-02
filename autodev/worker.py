@@ -23,6 +23,50 @@ FREE_LIMIT_RECORD = re.compile(
     rb'[^\r\n]*\bproviderID=opencode\b[^\r\n]*\berror\.error="AI_(?:APICall|Retry)Error:'
     rb'[^\r\n]*\bFree usage limit reached\.'
 )
+WORKER_ANSWER = "worker_answer.txt"
+MAX_ANSWER_BYTES = 16384
+MAX_ANSWER_LOG_BYTES = 4 * 1024 * 1024
+
+
+def _final_answer(payload: bytes) -> str | None:
+    """Find the final completed OpenCode text step in one attempt's JSON stream."""
+    if len(payload) > MAX_ANSWER_LOG_BYTES:
+        return None
+    active_step = None
+    texts: dict[str, str] = {}
+    answer = None
+    for line in payload.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(event, dict) or not isinstance(part := event.get("part"), dict):
+            continue
+        session = event.get("sessionID")
+        message = part.get("messageID")
+        if not isinstance(session, str) or not session or session != part.get("sessionID"):
+            continue
+        if not isinstance(message, str) or not message:
+            continue
+        key = (session, message)
+        kind = (event.get("type"), part.get("type"))
+        if kind == ("step_start", "step-start"):
+            active_step, texts, answer = key, {}, None
+        elif key == active_step and kind == ("text", "text"):
+            if isinstance(part.get("id"), str) and isinstance(part.get("text"), str):
+                texts[part["id"]] = part["text"]
+        elif key == active_step and kind == ("step_finish", "step-finish"):
+            if part.get("reason") == "stop" and texts:
+                answer = "\n".join(texts.values())
+            active_step = None
+    if not answer:
+        return None
+    clean = upstream.redact_secrets(upstream.ANSI_RE.sub("", answer))
+    clean = "".join(char for char in clean if char.isprintable() or char in "\n\t").strip() + "\n"
+    try:
+        return clean if clean.strip() and len(clean.encode("utf-8")) <= MAX_ANSWER_BYTES else None
+    except UnicodeEncodeError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -150,12 +194,16 @@ class WorkerRunner:
 
         def save(state: str, model: str | None, reason: str | None = None,
                  retry_at: float | None = None) -> WorkerResult:
-            upstream.atomic_write_json(checkpoint, {
+            record = {
                 "identity": identity, "status": state, "model": model,
                 "reason": reason, "retry_at": retry_at, "updated_at": upstream.utc_now(),
                 "started_at": started_at, "worker_seconds": elapsed, "model_failures": switches,
                 "sweep_tried": sorted(tried),
-            })
+            }
+            answer = folder / WORKER_ANSWER
+            if state == "succeeded" and models.settings.get("capture_worker_answer") is True and answer.is_file():
+                record["worker_answer_sha256"] = hashlib.sha256(answer.read_bytes()).hexdigest()
+            upstream.atomic_write_json(checkpoint, record)
             return WorkerResult(task, state, model, reason, retry_at)
 
         legacy_quota = bool(old and old.get("reason") == "opencode_free_usage_limit" and old.get("model"))
@@ -233,10 +281,11 @@ class WorkerRunner:
              model: str, resumed: bool, generation: int, on_start: Callable[[], None]):
         # Permission configuration helps constrain OpenCode. The pilot is scoped
         # to operator-approved sandbox worktrees; this is not an OS sandbox.
+        edit_permission = "deny" if models.settings.get("opencode_readonly") is True else "allow"
         local_settings = {
             "model": model, "small_model": model, "enabled_providers": [models.provider],
             "permission": {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
-                           "list": "allow", "edit": "allow", "external_directory": "deny"},
+                           "list": "allow", "edit": edit_permission, "external_directory": "deny"},
         }
         base_env = models.settings.get("opencode_environment", os.environ)
         env = {**base_env, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
@@ -328,7 +377,15 @@ class WorkerRunner:
                     failure = scanner.feed(name, chunk)
                     if failure is not None:
                         return exit_code, failure
-            return exit_code, scanner.finish()
+            failure = scanner.finish()
+            if exit_code == 0 and failure is None and models.settings.get("capture_worker_answer") is True:
+                stdout.seek(offsets[0])
+                answer = _final_answer(stdout.read(MAX_ANSWER_LOG_BYTES + 1))
+                if answer is not None:
+                    upstream.atomic_write_text(folder / WORKER_ANSWER, answer)
+                else:
+                    (folder / WORKER_ANSWER).unlink(missing_ok=True)
+            return exit_code, failure
 
     def run_batch(self, tasks: Iterable[tuple[WorkerTask, OpenCodeModels]],
                   *, max_workers: int,

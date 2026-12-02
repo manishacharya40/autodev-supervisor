@@ -11,11 +11,11 @@ from urllib.parse import quote
 from .github import Evidence, GitHubReader, _repository, _safe_path
 from .model_failover import atomic_write_json
 from .routing import COMMIT, TASK, Review, ReviewRouter
-from .worker import WorkerTask, _git
+from .worker import MAX_ANSWER_BYTES, WORKER_ANSWER, WorkerTask, _git
 
 
 def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
-                     router: ReviewRouter, github: GitHubReader) -> Review:
+                     router: ReviewRouter, github: GitHubReader, *, include_answer: bool = False) -> Review:
     repo = _repository(task.repository)
     if not TASK.fullmatch(task.task_id):
         raise ValueError("Invalid publication task ID")
@@ -34,6 +34,16 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
         raise ValueError("Read-only publication found checkout changes requiring review")
     if _git(task.checkout, "rev-parse", "HEAD") != baseline:
         raise ValueError("The checkout has moved since OpenCode completed")
+    answer = None
+    answer_digest = None
+    if include_answer:
+        answer_digest = source.get("worker_answer_sha256")
+        if not isinstance(answer_digest, str):
+            raise ValueError("No final OpenCode answer was captured for this completion")
+        with (folder / WORKER_ANSWER).open("rb") as stream:
+            answer = stream.read(2 * MAX_ANSWER_BYTES + 1)
+        if not answer or len(answer) > 2 * MAX_ANSWER_BYTES or hashlib.sha256(answer).hexdigest() != answer_digest:
+            raise ValueError("The saved OpenCode answer does not match the completed worker checkpoint")
 
     reference = f"refs/heads/{task.branch}"
     remote = f"https://github.com/{repo}.git"
@@ -44,7 +54,7 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
     checkpoint = folder / "publication.json"
     if checkpoint.exists():
         saved = json.loads(checkpoint.read_text(encoding="utf-8"))
-        if saved["task"] != expected or saved["bundle"] != bundle:
+        if saved["task"] != expected or saved["bundle"] != bundle or saved.get("answer_digest") != answer_digest:
             raise ValueError("Publication checkpoint belongs to a different task")
         commit = saved["commit"]
         parent = saved["parent"]
@@ -55,8 +65,9 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
         _check_base(task.checkout, baseline, parent, root)
         if _git(task.checkout, "--literal-pathspecs", "ls-tree", parent, "--", bundle):
             raise ValueError("The evidence path already exists")
-        commit = _stage_bundle(task, bundle, baseline, parent, source["model"])
-        atomic_write_json(checkpoint, {"task": expected, "bundle": bundle, "commit": commit, "parent": parent})
+        commit = _stage_bundle(task, bundle, baseline, parent, source["model"], answer)
+        atomic_write_json(checkpoint, {"task": expected, "bundle": bundle, "commit": commit, "parent": parent,
+                                       "answer_digest": answer_digest})
 
     _check_base(task.checkout, baseline, parent, root)
     if _git(task.checkout, "rev-list", "--parents", "-n", "1", commit).split() != [commit, parent]:
@@ -90,7 +101,8 @@ def _check_base(checkout: Path, baseline: str, parent: str, root: str) -> None:
         raise ValueError("Project files changed on GitHub since the worker baseline")
 
 
-def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, model: str | None) -> str:
+def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, model: str | None,
+                  answer: bytes | None = None) -> str:
     def document(value) -> bytes:
         return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -105,6 +117,9 @@ def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, mod
         "limitations.md": b"Completion records the worker exit status and the unchanged worktree. Technical acceptance requires review.\n",
         "worker_result.json": document({"exit_code": 0, "model": model}),
     }
+    if answer is not None:
+        files[WORKER_ANSWER] = answer
+        files["implementation_summary.md"] += b"The captured final response is in worker_answer.txt.\n"
     files["manifest.json"] = document({"file_count": len(files), "files": [
         {"path": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
         for name, content in sorted(files.items())

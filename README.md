@@ -159,8 +159,14 @@ an evidence-only commit, verifies the published commit, and queues it for
 the review watcher. It stops if project files changed. The evidence contains
 the trusted objective and worker execution metadata. Raw worker logs stay in
 the local state directory and no independent test execution is claimed.
+To authorize publication of the final response as well, set
+`publish_worker_answer` to `true` in both the project and job. AutoDev
+captures only text from the successful attempt's final completed step,
+redacts recognized secret formats, and checks the saved answer against
+the worker checkpoint before adding it to the evidence manifest. This
+option is intended for tasks whose answers are approved for the destination.
 Rerunning the same batch after an interrupted handoff resumes the saved
-publication. GitHub acceptance of a live automatic publication is pending.
+publication. Live Windows publication of the answer remains to be verified.
 
 ## Local control center
 

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -25,6 +26,18 @@ assert config["permission"]["*"] == "deny"
 started = time.time()
 if "check-stdin-eof" in sys.argv[-1]:
     assert sys.stdin.read() == ""
+if "capture-answer" in sys.argv[-1]:
+    assert config["permission"]["edit"] == "deny"
+    def emit(kind, part_type, **extra):
+        part = {"type":part_type, "messageID":"message-1", "sessionID":"session-1", **extra}
+        print(json.dumps({"type":kind, "sessionID":"session-1", "part":part}))
+    emit("step_start", "step-start")
+    emit("text", "text", id="draft", text="This preliminary text stays local.")
+    emit("tool_use", "tool", output="This tool output stays local.")
+    emit("step_finish", "step-finish", reason="tool-calls")
+    emit("step_start", "step-start")
+    emit("text", "text", id="answer", text="The README title is Demo. token=private")
+    emit("step_finish", "step-finish", reason="stop")
 if "diagnostic-timeout" in sys.argv[-1]:
     assert os.environ["XDG_CONFIG_HOME"] == "sandbox-profile"
     print("service=session.prompt private-value-not-for-report", file=sys.stderr, flush=True)
@@ -149,6 +162,17 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Last startup stage: session.prompt", result.reason)
         self.assertIn("Output bytes: 0.", result.reason)
         self.assertNotIn("private-value-not-for-report", result.reason)
+
+    def test_read_only_worker_checkpoints_only_the_final_sanitized_answer(self):
+        task, models = self.setup_task("capture", "capture-answer")
+        models.settings.update({"capture_worker_answer": True, "opencode_readonly": True})
+        result = self.runner.execute(task, models)
+        self.assertEqual(result.status, "succeeded")
+        folder = self.root / "state/capture/TASK-1"
+        path = folder / "worker_answer.txt"
+        self.assertEqual(path.read_text(encoding="utf-8"), "The README title is Demo. [REDACTED]\n")
+        checkpoint = json.loads((folder / "checkpoint.json").read_text())
+        self.assertEqual(checkpoint["worker_answer_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_opencode_free_limit_tries_every_free_model_before_waiting(self):
         task, _ = self.setup_task("quota", "free-usage-limit")

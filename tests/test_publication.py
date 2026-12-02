@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -71,3 +72,21 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(git(remote, "rev-parse", "refs/heads/pilot"), later.evidence_commit)
             self.assertEqual(git(checkout, "rev-parse", "HEAD"), baseline)
             self.assertEqual(git(checkout, "status", "--porcelain"), "")
+
+            third = completed("JOB-3")
+            worker_file = third[1] / "checkpoint.json"
+            worker = json.loads(worker_file.read_text(encoding="utf-8"))
+            answer_path = third[1] / "worker_answer.txt"
+            answer_path.write_bytes(b"The README title is original.\n")
+            with self.assertRaisesRegex(ValueError, "No final OpenCode answer"):
+                publish_readonly(*third, "exchange", router, PublishedRef(), include_answer=True)
+            worker["worker_answer_sha256"] = hashlib.sha256(answer_path.read_bytes()).hexdigest()
+            worker_file.write_text(json.dumps(worker), encoding="utf-8")
+            published = publish_readonly(*third, "exchange", router, PublishedRef(), include_answer=True)
+            self.assertEqual(
+                git(remote, "show", f"{published.evidence_commit}:exchange/tasks/JOB-3/worker_answer.txt"),
+                "The README title is original.",
+            )
+            answer_path.write_bytes(b"unverified replacement")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                publish_readonly(*third, "exchange", router, PublishedRef(), include_answer=True)
