@@ -151,3 +151,19 @@ pilot. Use only disposable, trusted sandbox worktrees and configuration.
 The pilot does not commit or push worker changes. This is not an OS security
 sandbox. Use Ctrl+C to stop the review loop. Pausing a project prevents new
 review submissions and excludes it from newly prepared worker batches.
+
+## Read-only control-center preview
+
+With a pilot config, run `python -m autodev.dashboard --config pilot.local.json`
+from the AutoDev directory. Open `http://127.0.0.1:8787`. It shows every
+configured project, separate worker and supervisor states, review counts,
+provider waits, and recent review activity from local checkpoints. A
+checkpoint shows when a worker state was recorded. Process liveness and
+GitHub connectivity are not inferred from the checkpoint. The page
+does not start, pause, or change any process or send any message.
+
+The next UI increment adds authenticated project controls and a project
+details worker panel using OpenHands Agent Canvas. Keep GitHub connectivity,
+test results, task duration, roadmap progress, model switching, outstanding
+defects, verified handovers, and global controls in the acceptance checklist.
+Give those fields real data sources before showing them.

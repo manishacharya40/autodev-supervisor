@@ -1,0 +1,28 @@
+:root { color-scheme: dark; font-family: "Segoe UI", system-ui, sans-serif; background:#12171e; color:#edf2f5; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+.masthead { border-bottom:1px solid #2e3845; padding:16px max(20px, calc((100vw - 1390px)/2)); background:#161d26; display:flex; align-items:center; gap:12px; font-weight:650; }
+.mark { display:grid; place-items:center; border-radius:7px; background:#a9e5cd; color:#13382f; width:30px; height:30px; font-weight:800; }
+main { margin: 0 auto; max-width: 1440px; padding: 35px 24px; }
+h1 { margin: 0; font-size:clamp(1.8rem,4vw,2.5rem); letter-spacing:-.04em; }
+h2 { margin:0 0 4px; font-size:1.1rem; overflow-wrap:anywhere; }
+p { margin:.3rem 0; color:#aebac8; overflow-wrap:anywhere; }
+.heading { display:flex; align-items:end; justify-content:space-between; gap:16px; margin-bottom:22px; }
+#updated { font-size:.85rem; text-align:right; }
+.board { border:1px solid #2e3845; border-radius:12px; background:#19212b; overflow:hidden; }
+.project { display:grid; grid-template-columns: 1.05fr 1fr 1fr auto; gap:20px; align-items:start; padding:20px; border-bottom:1px solid #2e3845; }
+.project:last-child { border-bottom:0; }
+.label { font-size:.77rem; color:#aebac8; display:block; margin-bottom:6px; }
+.badge { color:#c7d7fa; background:#27354b; padding:4px 8px; border-radius:5px; display:inline-block; font-size:.88rem; }
+.badge.good { color:#aee9cf; background:#213e36; }
+.badge.wait { color:#f4d299; background:#403623; }
+.badge.error { color:#ffc9c4; background:#492e32; }
+.details { grid-column:1/-1; padding-top:12px; border-top:1px solid #2e3845; }
+summary { cursor:pointer; color:#bbcdf7; width:fit-content; }
+.meta { color:#aebac8; font-size:.85rem; overflow-wrap:anywhere; }
+ul { padding-left:20px; margin-bottom:0; }
+li { margin-bottom:8px; }
+a { color:#afc8fc; overflow-wrap:anywhere; }
+.empty { padding:24px; }
+@media(max-width:850px) { .project { grid-template-columns:1fr 1fr; } }
+@media(max-width:520px) { main { padding:24px 14px; } .heading { display:block; } #updated { text-align:left; margin-top:10px; } .project { grid-template-columns:1fr; gap:12px; } }
