@@ -8,6 +8,7 @@ from unittest.mock import patch
 import zipfile
 
 from autodev.github import IssueReceiptReader
+from autodev.dashboard import snapshot
 from autodev.portable import export_projects, import_projects, restore_checkout
 from autodev.routing import ReviewRouter
 from autodev.sandbox import sandbox_conversation
@@ -21,6 +22,7 @@ class PortableProjectTests(unittest.TestCase):
             restore = root / "restore.json"
             reader = IssueReceiptReader("owner/repo", 1, 20, 30)
             project = {"id": "demo", "name": "Demo", "repository": "owner/repo", "checkout": str(root / "checkout"),
+                       "branch": "development",
                        "conversation_url": sandbox_conversation(1, "demo"),
                        "receipts": {"repository": reader.repository, "issue": reader.issue,
                                     "author_id": reader.author_id, "app_id": reader.app_id},
@@ -31,6 +33,7 @@ class PortableProjectTests(unittest.TestCase):
             router = ReviewRouter(root / "original/reviews.sqlite3")
             router.register("demo", "Demo", project["repository"], project["conversation_url"], reader.source)
             router.enqueue("demo", "TASK-1", "owner/repo", "a" * 40)
+            router.record_dispatch("demo", "running", task_id="TASK-1")
             work = root / "original/workers/demo/TASK-1"
             work.mkdir(parents=True)
             (work / "checkpoint.json").write_text("{}")
@@ -41,6 +44,8 @@ class PortableProjectTests(unittest.TestCase):
                 self.assertNotIn("state/workers/demo/TASK-1/stdout.log", archive.namelist())
             import_projects(restore, bundle)
             self.assertEqual(ReviewRouter(root / "restored/reviews.sqlite3").status()[0]["task_id"], "TASK-1")
+            history = snapshot(restore)["projects"][0]["supervisor"]["dispatch_activity"]
+            self.assertEqual([(event["task_id"], event["state"]) for event in history], [("TASK-1", "running")])
             self.assertTrue((root / "restored/workers/demo/TASK-1/checkpoint.json").exists())
             with self.assertRaisesRegex(ValueError, "empty installation"):
                 import_projects(restore, bundle)

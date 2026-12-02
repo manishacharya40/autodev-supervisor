@@ -1,12 +1,14 @@
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from autodev.desktop import WindowsDesktop
+from autodev.dashboard import snapshot
 from autodev.pilot import Pilot
 from autodev.routing import Delivery
 from autodev.sandbox import sandbox_conversation
@@ -64,6 +66,62 @@ class PilotTests(unittest.TestCase):
         idle.assert_called_once_with(3)
         self.assertEqual([json.loads(call.args[0])["attempted"]["state"] for call in output.call_args_list],
                          ["submitted", "submitted"])
+
+    def test_dispatch_history_replays_contention_without_duplicates_after_restart(self):
+        pilot = self.pilot()
+        pilot.register()
+        project = self.project["id"]
+        starting = {"project": project, "task": "JOB-1", "state": "dispatching"}
+        waiting = {**starting, "state": "provider_wait", "reason": "token=fixture expires",
+                   "retry_at": 1800000000}
+        with patch.object(pilot.router, "record_dispatch", side_effect=sqlite3.OperationalError("locked")):
+            self.assertTrue(pilot._journal_dispatch(starting)["history_pending"])
+            self.assertTrue(pilot._journal_dispatch(waiting)["history_pending"])
+        outbox = pilot.root / "dispatch" / "pending" / f"{project}.json"
+        first, _ = json.loads(outbox.read_bytes())
+        self.assertNotIn("token=fixture", outbox.read_text())
+        # Simulate an interrupted replay after the first event committed.
+        pilot.router.record_dispatch(project, first["state"], task_id=first["task"],
+                                     observed_at=first["observed_at"], event_id=first["event_id"])
+        restarted = self.pilot()
+        restarted.register()
+        restarted.router.control("pause", [project])
+        restarted._journal_dispatch({**starting, "state": "paused"})
+        self.assertFalse(outbox.exists())
+        state = snapshot(self.config)["projects"][0]
+        history = state["supervisor"]["dispatch_activity"]
+        self.assertEqual(len(history), 4)
+        self.assertEqual({event["state"] for event in history},
+                         {"dispatching", "provider_wait", "operator_pause", "paused"})
+        self.assertEqual(next(event for event in history if event["state"] == "provider_wait")["retry_at"],
+                         1800000000)
+        self.assertEqual(state["supervisor"]["mode"], "paused")
+
+    def test_project_scheduler_restarts_unexpected_exit_but_respects_stop(self):
+        pilot = self.pilot()
+        stop = Mock()
+        stop.is_set.return_value = False
+        report = Mock()
+        with patch.object(pilot, "_serve_plan", side_effect=[SystemExit(), None]) as serve:
+            pilot._watch_plan(self.project["id"], None, None, stop, report, Event(), Event())
+        self.assertEqual(serve.call_count, 2)
+        self.assertEqual(report.call_args.args[0]["standing_plan"]["state"], "scheduler_retry")
+        stop.wait.assert_called_once_with(2)
+        stop.is_set.return_value = True
+        with patch.object(pilot, "_serve_plan") as serve:
+            pilot._watch_plan(self.project["id"], None, None, stop, report, Event(), Event())
+        serve.assert_not_called()
+
+    def test_project_scheduler_gives_up_after_three_restarts(self):
+        pilot = self.pilot()
+        stop = Mock()
+        stop.is_set.return_value = False
+        report = Mock()
+        with patch.object(pilot, "_serve_plan", side_effect=SystemExit) as serve:
+            pilot._watch_plan(self.project["id"], None, None, stop, report, Event(), Event())
+        self.assertEqual(serve.call_count, 4)
+        self.assertEqual([item.args[0] for item in stop.wait.call_args_list], [2, 4, 8])
+        self.assertEqual(report.call_args.args[0]["standing_plan"]["state"], "blocked")
 
     def test_restart_preserves_binding_and_rejects_changed_receipt_source(self):
         self.pilot().register()

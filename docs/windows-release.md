@@ -102,6 +102,19 @@ The supervisor checks memory and storage floors at worker admission and
 keeps ChatGPT desktop submissions serialized while receipt polling continues
 independently.
 
+Each project's details show worker and scheduler activity alongside review
+receipts. The history identifies when a worker actually started, why work
+waited, the next scheduled retry, and any pause or stop requested by the
+operator. The database records these events across restarts. If SQLite
+is temporarily unavailable, the scheduler saves pending history in local
+state and replays it on a later event. The standing worker and review rules
+still decide when a task can run or advance.
+
+An unexpected project scheduler exit gets up to three restart attempts
+with delays of 2, 4 and 8 seconds. Restarts check the existing task checkpoint.
+They stop at a known blocker, when ownership is unclear, or when the operator
+has stopped the service.
+
 ## Handover and backups
 
 Use **Change supervisor** with an existing conversation inside the same

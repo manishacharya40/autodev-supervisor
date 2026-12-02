@@ -70,6 +70,9 @@ def _read_reviews(database: Path) -> dict:
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
+        has_dispatch = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_events'"
+        ).fetchone() is not None
         result = {}
         for project in db.execute("SELECT project_id,repository,conversation_url,generation,paused FROM projects"):
             key = project["project_id"]
@@ -100,12 +103,17 @@ def _read_reviews(database: Path) -> dict:
                 SELECT task_id,state,verdict,evidence_commit,receipt_id,generation FROM reviews
                 WHERE project_id=? ORDER BY sequence DESC LIMIT 50
             """, (key,))]
+            dispatch_activity = [dict(row) for row in db.execute("""
+                SELECT task_id,state,reason,retry_at,recorded_at FROM dispatch_events
+                WHERE project_id=? ORDER BY recorded_at DESC, sequence DESC LIMIT 30
+            """, (key,))] if has_dispatch else []
             result[key] = {
                 "repository": project["repository"], "conversation_url": project["conversation_url"],
                 "generation": project["generation"], "mode": ProjectMode(project["paused"]).name.lower(),
                 "review": dict(latest) if latest else None,
                 "reviewed": totals["reviewed"], "pending": totals["pending"],
                 "handover": dict(handover) if handover else None, "activity": activity, "history": history,
+                "dispatch_activity": dispatch_activity,
             }
         return result
 

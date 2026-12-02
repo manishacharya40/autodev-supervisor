@@ -169,6 +169,18 @@ CREATE TABLE IF NOT EXISTS events (
     request_id TEXT NOT NULL REFERENCES reviews(request_id),
     state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dispatch_events (
+    sequence INTEGER PRIMARY KEY,
+    event_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    task_id TEXT,
+    state TEXT NOT NULL,
+    reason TEXT,
+    retry_at REAL,
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dispatch_events_by_project ON dispatch_events(project_id, sequence);
+CREATE INDEX IF NOT EXISTS dispatch_events_by_time ON dispatch_events(project_id, recorded_at, sequence);
 """
 
 
@@ -264,6 +276,8 @@ class ReviewRouter:
                     raise ValueError("Unknown project")
                 if required is None or row["paused"] == required:
                     db.execute("UPDATE projects SET paused=? WHERE project_id=?", (target, project_id))
+                    if row["paused"] != target:
+                        self._insert_dispatch(db, project_id, (None, f"operator_{action}", None, None))
                     if target == ProjectMode.STOPPED and row["paused"] != target:
                         db.execute("""
                             INSERT INTO stop_requests(project_id,generation) VALUES (?,1)
@@ -512,6 +526,29 @@ class ReviewRouter:
             row = db.execute("SELECT digest FROM standing_plans WHERE project_id=?", (project_id,)).fetchone()
             if row["digest"] != digest:
                 raise ValueError("The standing plan changed after it was approved")
+
+    def record_dispatch(self, project_id: str, state: str, *, task_id: str | None = None,
+                        reason: str | None = None, retry_at: float | None = None,
+                        observed_at: str | None = None, event_id: str | None = None) -> None:
+        """Remember observed worker and scheduling transitions across restarts."""
+        fields = (task_id, state, reason, retry_at)
+        with self.transaction() as db:
+            last = db.execute(
+                "SELECT task_id,state,reason,retry_at FROM dispatch_events "
+                "WHERE project_id=? ORDER BY sequence DESC LIMIT 1", (project_id,),
+            ).fetchone()
+            if last is not None and tuple(last) == fields:
+                return
+            self._insert_dispatch(db, project_id, fields, observed_at, event_id)
+
+    @staticmethod
+    def _insert_dispatch(db, project_id, fields, observed_at=None, event_id=None):
+        db.execute(
+            "INSERT INTO dispatch_events (event_id,project_id,task_id,state,reason,retry_at,recorded_at) "
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+            (event_id or uuid4().hex, project_id, *fields,
+             observed_at or datetime.now(UTC).isoformat(timespec="milliseconds")),
+        )
 
     def dispatch_snapshot(self, project_id: str) -> tuple[ProjectMode, bool, dict]:
         with closing(sqlite3.connect(self.database)) as db:

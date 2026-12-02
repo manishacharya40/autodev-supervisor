@@ -18,6 +18,7 @@ from .routing import COMMIT, TASK, conversation_identity, desktop_lock
 MAX_ARCHIVE = 32 * 1024 * 1024
 STATE_PATH = re.compile(
     r"state/(?:reviews\.sqlite3|model-health/[0-9a-f]{64}\.json|handover-records/[0-9a-f]{64}\.json|"
+    r"dispatch/(?:pending/)?[A-Za-z0-9_.-]+\.json|"
     r"workers/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:checkpoint\.json|publication(?:_retry|_diagnosis)?\.json|"
     r"checks\.json|worker_answer\.txt))"
 )
@@ -58,6 +59,8 @@ def export_projects(config: Path) -> bytes:
             archive.writestr("projects.json", json.dumps(doc, ensure_ascii=False, indent=2))
             files = list(root.glob("workers/*/*/*.json")) + list(root.glob("workers/*/*/worker_answer.txt"))
             files += list(root.glob("model-health/*.json")) + list(root.glob("handover-records/*.json"))
+            files += list(root.glob("dispatch/*.json"))
+            files += list(root.glob("dispatch/pending/*.json"))
             if backup.exists():
                 files.append(backup)
             for path in sorted(files):

@@ -23,6 +23,23 @@ const workerLabels = {
   interrupted: ["Interrupted", "error"], blocked: ["Blocked", "error"],
   crashed: ["Crashed", "error"], evidence_missing: ["Evidence missing", "error"]
 };
+const dispatchActions = {
+  worker_capacity_wait: "Scheduler is waiting for a worker slot.",
+  dispatching: "Scheduler is checking the task checkpoint and launch conditions.",
+  running: "OpenCode owns this task.",
+  review_queued: "The relay will submit this task for independent review.",
+  review_pending: "The relay is waiting for a verified supervisor receipt.",
+  provider_wait: "The scheduler will check available free models again.",
+  publication_wait: "The scheduler will retry publication from the saved checkpoint.",
+  database_retry: "The scheduler will retry the database operation.",
+  scheduler_retry: "AutoDev will restart this project’s scheduler and reconcile its task checkpoint.",
+  supervisor_handover: "Waiting for the incoming supervisor to verify the handover.",
+  review_withheld: "The review was withheld. Its receipt explains what remains unresolved.",
+  correction_limit_exhausted: "The authorized correction budget is exhausted.",
+  no_approved_correction: "There is no authorized correction for this outcome.",
+  no_scoped_correction: "The supervisor did not provide a corrective objective.",
+  plan_complete: "The approved standing plan has finished."
+};
 function node(tag, value, style) {
   const item = document.createElement(tag);
   if (value) item.textContent = value;
@@ -329,8 +346,26 @@ function renderProject(project, open) {
   if (review?.receipt_id) details.append(node("p", `Receipt ID: ${review.receipt_id}`, "meta"));
   if (checkpoint?.reason) details.append(node("p", `Worker checkpoint: ${checkpoint.reason}`, "meta"));
   if (project.dispatch) {
-    details.append(node("p", [project.dispatch.state.replaceAll("_", " "), project.dispatch.reason]
+    const dispatch = project.dispatch;
+    details.append(node("p", [dispatch.task, dispatch.state.replaceAll("_", " "), dispatch.reason]
       .filter(Boolean).join(" · "), "meta"));
+    if (state?.mode === "running") {
+      const action = dispatchActions[dispatch.state];
+      if (action) details.append(node("p", action, "meta"));
+      if (Number.isFinite(dispatch.retry_at)) {
+        details.append(node("p", `Next retry ${date(dispatch.retry_at * 1000)}`, "meta"));
+      }
+    }
+    if (dispatch.history_pending) details.append(node("p", "Recent activity is saved locally and awaiting database sync.", "meta"));
+  }
+  if (state?.dispatch_activity?.length) {
+    const list = node("ul");
+    for (const event of state.dispatch_activity) {
+      list.append(node("li", [
+        date(event.recorded_at), event.task_id, event.state.replaceAll("_", " "), event.reason
+      ].filter(Boolean).join(" · "), "meta"));
+    }
+    details.append(node("h3", "Worker and scheduler activity"), list);
   }
   if (checkpoint?.publication_retry?.reason) {
     const retry = checkpoint.publication_retry;

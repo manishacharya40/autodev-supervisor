@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from dataclasses import asdict
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess
 from threading import Event, Lock, Semaphore, Thread
 import time
+from uuid import uuid4
 
 from .desktop import WindowsDesktop
 from .github import Evidence, GitHubReader, IssueReceiptReader, _safe_path
@@ -146,11 +148,10 @@ class Pilot:
         ready = {key: Event() for key in plans}
 
         def report(event: dict) -> None:
+            if state := event.get("standing_plan"):
+                event = {**event, "standing_plan": self._journal_dispatch(state)}
             with output:
                 print(json.dumps(event), flush=True)
-                if state := event.get("standing_plan"):
-                    atomic_write_json(self.root / "dispatch" / f"{state['project']}.json",
-                                      {**state, "observed_at": utc_now()})
 
         def watch_receipts() -> None:
             while not stop.is_set():
@@ -173,7 +174,7 @@ class Pilot:
         receipts.start()
         slots = Semaphore(max_workers)
         workers = [
-            Thread(target=self._serve_plan, args=(key, plan, slots, stop, report, ready[key], review_ready),
+            Thread(target=self._watch_plan, args=(key, plan, slots, stop, report, ready[key], review_ready),
                    name=f"autodev-plan-{key}")
             for key, plan in plans.items()
         ]
@@ -219,6 +220,51 @@ class Pilot:
             for worker in workers:
                 worker.join()
 
+    def _journal_dispatch(self, state: dict) -> dict:
+        state = {**state, "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                 "event_id": uuid4().hex}
+        if state.get("reason"):
+            state["reason"] = redact_secrets(state["reason"])[:500]
+        path = self.root / "dispatch" / f"{state['project']}.json"
+        outbox = path.parent / "pending" / path.name
+        unsaved = json.loads(outbox.read_bytes()) if outbox.is_file() else []
+        unsaved.append(state)
+        try:
+            for pending in unsaved:
+                self.router.record_dispatch(
+                    pending["project"], pending["state"], task_id=pending.get("task"),
+                    reason=pending.get("reason"), retry_at=pending.get("retry_at"),
+                    observed_at=pending["observed_at"], event_id=pending["event_id"],
+                )
+        except sqlite3.Error:
+            atomic_write_json(outbox, unsaved)
+            state = {**state, "history_pending": True}
+        else:
+            outbox.unlink(missing_ok=True)
+        atomic_write_json(path, state)
+        return state
+
+    def _watch_plan(self, key, plan, slots, stop, report, ready, review_ready):
+        for attempt in range(4):
+            if stop.is_set():
+                return
+            try:
+                self._serve_plan(key, plan, slots, stop, report, ready, review_ready)
+                return
+            except (Exception, SystemExit) as exc:
+                if stop.is_set():
+                    return
+                failure = type(exc).__name__
+                if attempt == 3:
+                    report({"standing_plan": {"project": key, "state": "blocked",
+                                              "reason": f"Scheduler restart limit reached ({failure})"}})
+                    return
+                delay = 2 ** (attempt + 1)
+                report({"standing_plan": {"project": key, "state": "scheduler_retry",
+                                          "reason": f"Scheduler exited unexpectedly ({failure})",
+                                          "retry_at": time.time() + delay}})
+                stop.wait(delay)
+
     def _serve_plan(self, key, plan, slots, stop, report, ready, review_ready):
         def mode(project):
             if stop.is_set():
@@ -226,22 +272,32 @@ class Pilot:
             current, handover, _ = self.router.dispatch_snapshot(project)
             return ProjectMode.PAUSED if handover and current == ProjectMode.RUNNING else current
 
-        runner = WorkerRunner(self.root / "workers", mode=mode, stop_generation=self.router.stop_generation)
+        def worker_started(task, _model):
+            report({"standing_plan": {"project": key, "task": task.task_id, "state": "running"}})
+
+        runner = WorkerRunner(self.root / "workers", mode=mode, stop_generation=self.router.stop_generation,
+                              on_worker_start=worker_started)
         reported = None
         database_waits = 0
+        active_task = None
         while not stop.is_set():
             try:
                 entry, reason = plan.next_task(self.router, key)
                 if entry is None:
                     if reason != reported:
-                        report({"standing_plan": {"project": key, "state": reason}})
+                        report({"standing_plan": {"project": key, "task": active_task, "state": reason}})
                         reported = reason
                     if reason == "plan_complete":
                         return
                     ready.wait(3)
                     ready.clear()
                     continue
+                active_task = entry["task_id"]
                 if not slots.acquire(timeout=3):
+                    if reported != "worker_capacity_wait":
+                        report({"standing_plan": {"project": key, "task": active_task,
+                                                  "state": "worker_capacity_wait"}})
+                        reported = "worker_capacity_wait"
                     continue
                 try:
                     current, _ = plan.next_task(self.router, key)
@@ -250,7 +306,7 @@ class Pilot:
                     blocker = resource_blocker(self.root, self.checkouts[key], self.resources)
                     if blocker:
                         if reported != blocker:
-                            report({"standing_plan": {"project": key, "state": blocker}})
+                            report({"standing_plan": {"project": key, "task": active_task, "state": blocker}})
                             reported = blocker
                         # Release capacity before waiting so another checkout can run.
                         result = None
@@ -258,7 +314,7 @@ class Pilot:
                         job = {**entry, "publish_readonly": True, "publish_worker_answer": True,
                                "require_worker_report": True}
                         task, models, publisher = self._worker_job(key, job, standing=True)
-                        report({"standing_plan": {"project": key, "task": task.task_id, "state": "starting"}})
+                        report({"standing_plan": {"project": key, "task": task.task_id, "state": "dispatching"}})
                         result = runner.execute(task, models, publish=publisher)
                         if result.status in DIAGNOSIS_STATES and (
                                 result.reason != "operator_stop_needs_reconciliation"):
@@ -271,6 +327,7 @@ class Pilot:
                     continue
                 report({"standing_plan": {"project": key, "task": task.task_id, "state": result.status,
                                           "reason": result.reason, "retry_at": result.retry_at}})
+                reported = None
                 if (result.status == "review_queued" or result.status in DIAGNOSIS_STATES) and (
                         result.reason != "operator_stop_needs_reconciliation"):
                     review_ready.set()
@@ -287,14 +344,14 @@ class Pilot:
                 if (getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
                         and database_waits <= 3):
                     delay = 2 ** database_waits
-                    report({"standing_plan": {"project": key, "state": "database_retry",
+                    report({"standing_plan": {"project": key, "task": active_task, "state": "database_retry",
                                               "reason": "database_busy", "retry_at": time.time() + delay}})
                     stop.wait(delay)
                     continue
-                report({"standing_plan": {"project": key, "state": "blocked", "reason": str(exc)}})
+                report({"standing_plan": {"project": key, "task": active_task, "state": "blocked", "reason": str(exc)}})
                 return
             except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                report({"standing_plan": {"project": key, "state": "blocked", "reason": str(exc)}})
+                report({"standing_plan": {"project": key, "task": active_task, "state": "blocked", "reason": str(exc)}})
                 return
 
     def _queue_diagnosis(self, result):
