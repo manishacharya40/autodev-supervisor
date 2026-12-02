@@ -122,7 +122,16 @@ def run_worker(fixture: dict, root: Path, checkout: Path, project: str,
         review = publish_readonly(completed, folder, fixture["evidence_root"], router, github)
 
     print("Checking OpenCode for a verified free model.", flush=True)
-    result = runner.execute(task, models, publish=publish)
+    max_retries = 3
+    for attempt in range(max_retries + 1):
+        result = runner.execute(task, models, publish=publish)
+        if result.status != "provider_wait" or not result.retry_at or attempt == max_retries:
+            break
+        delay = max(0, result.retry_at - time.time())
+        reason = FREE_LIMIT_MESSAGE if result.reason == "opencode_free_usage_limit" else result.reason
+        print(f"Waiting for a free model. {reason or 'Provider unavailable'}. "
+              f"Retry {attempt + 1} of {max_retries} in {delay:.0f}s.", flush=True)
+        time.sleep(delay)
     if result.status != "review_queued" or review is None:
         if result.reason == "opencode_free_usage_limit":
             detail = FREE_LIMIT_MESSAGE
@@ -196,6 +205,9 @@ def main() -> int:
         fixture = json.loads(fixture_path.read_text(encoding="utf-8-sig"))
         state = "sandbox-workflow-state" if fixture.get("objective") else "sandbox-review-state"
         return 0 if run(fixture, Path(state).resolve()) else 1
+    except KeyboardInterrupt:
+        print("Sandbox test stopped. Saved progress was retained.")
+        return 130
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"Sandbox test stopped. {exc}")
         return 1

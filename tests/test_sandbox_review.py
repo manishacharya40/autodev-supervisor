@@ -63,6 +63,30 @@ class SandboxReviewTests(unittest.TestCase):
                              str(root / "opencode" / "config"))
             self.assertEqual(publish.call_args.args[1:], (folder, "exchange", router, github))
 
+    def test_workflow_retries_the_same_task_at_the_recorded_provider_retry_time(self):
+        fixture = {"repository": "owner/sandbox", "branch": "pilot", "task": "TASK-1",
+                   "objective": "Read only", "evidence_root": "exchange"}
+        with (patch("autodev.sandbox_review.find_opencode", return_value=Path("opencode.exe")),
+              patch("autodev.sandbox_review.WorkerRunner") as runner,
+              patch("autodev.sandbox_review.OpenCodeModels"),
+              patch("autodev.sandbox_review.publish_readonly") as publisher,
+              patch("autodev.sandbox_review.time.time", return_value=1000),
+              patch("autodev.sandbox_review.time.sleep") as sleep, patch("builtins.print")):
+            execution = runner.return_value.execute
+
+            def execute(task, _models, *, publish):
+                if execution.call_count == 1:
+                    return SimpleNamespace(status="provider_wait", reason="opencode_free_usage_limit",
+                                           retry_at=1300)
+                publish(task, Path("completed"))
+                return SimpleNamespace(status="review_queued")
+
+            execution.side_effect = execute
+            result = run_worker(fixture, Path("state"), Path("checkout"), "demo", Mock(), Mock())
+            self.assertIs(result, publisher.return_value)
+            sleep.assert_called_once_with(300)
+            self.assertEqual(execution.call_args_list[0].args[0], execution.call_args_list[1].args[0])
+            publisher.assert_called_once()
     def test_finds_open_code_from_an_existing_installation_config(self):
         with (TemporaryDirectory() as temp, patch("autodev.sandbox_review.shutil.which", return_value=None),
               patch.dict("autodev.sandbox_review.os.environ", clear=True),

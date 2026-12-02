@@ -255,6 +255,8 @@ uses a separate `sandbox-workflow-state` directory and requires a verified
 free OpenCode model. The same launcher publishes and verifies the resulting
 evidence before it sends the review. If AutoDev cannot locate OpenCode or
 verify free-model eligibility, the workflow stops with a diagnostic.
+An observed provider cooldown triggers up to three automatic retries at the
+recorded retry times. The sandbox keeps its checkpoint between launches.
 
 In the Windows sandbox run, the operator confirmed the launcher sent the
 review. ChatGPT published GitHub comment `7336644726` for
