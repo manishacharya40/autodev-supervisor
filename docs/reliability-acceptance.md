@@ -71,7 +71,7 @@ Use an isolated Windows data directory and disposable repositories, code folders
 | AT-01 | NOT TESTED | Worker evidence SHA, independent receipt and next accepted task. |
 | AT-02 | NOT TESTED | Inject nonzero exit; record diagnosis, corrective instruction, accepted worker and later approval. |
 | AT-03 | NOT TESTED | Terminate mock fault target within the real worker setup; record PID ownership and recovery with no duplicate execution. |
-| AT-04 | NOT TESTED | Controlled hang; record deadline, diagnosis and recovery outcome. |
+| AT-04 | PASS | Installed RC11 stopped a deliberately hung fixture worker at its deadline, cooled the selected `opencode/hy4-flash-free` model, and started the supervised correction on `opencode/nemotron-3.5-super-vl-free`. The correction ultimately published approved evidence using `opencode/seaglass-alpha-free`. AutoDev dispatched the successor, whose rejected report was successfully corrected after an operator restarted the test harness. [Timeout diagnosis](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7381782199) [Timeout correction](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7381818252) [Successor correction](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7382161652) |
 | AT-05 | PARTIAL | The installed RC5 worker emitted tool events and no report text. ChatGPT rejected the missing report and AutoDev dispatched a correction. No completed publication or approval was observed. |
 | AT-06 | NOT TESTED | Exit zero on a no-op task with required changes; supervisor must reject or route correction. |
 | AT-07 | NOT TESTED | Interrupt publish; retain worktree and test results; verify the same prepared commit and no rebuild. |
