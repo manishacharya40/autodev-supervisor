@@ -796,6 +796,9 @@ class ModelHealthStore:
         maximum = int(config.get("model_retry_max_seconds", 900))
         if failure.kind == "opencode_free_usage_limit":
             base = max(base, 300)
+        if failure.kind == "worker_timeout":
+            base = max(base, 300)
+            maximum = max(maximum, base)
         if failure.kind in {"quota", "opencode_free_usage_limit"}:
             maximum = max(maximum, int(config.get("model_quota_cooldown_max_seconds", 3600)))
         elif failure.kind == "provider_unavailable" or failure.kind == "network":

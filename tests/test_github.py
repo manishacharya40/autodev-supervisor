@@ -128,6 +128,7 @@ class GitHubEvidenceTests(unittest.TestCase):
         review = self.router.enqueue("sample", "BUILD-1", self.evidence.repository, "", failure="evidence missing")
         prompt = self.reader.review_prompt(review, "exchange")
         self.assertIn("No evidence commit is asserted", prompt)
+        self.assertIn("Do not direct the worker to look for local supervisor logs outside that checkout", prompt)
         self.assertNotIn("/tree/", prompt)
         self.router.pump_one(SimulatedDesktop())
         payload = {"request_id": review.request_id, "binding": _review_digest(review), "verdict": "reject",

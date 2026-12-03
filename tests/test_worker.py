@@ -477,6 +477,39 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Output bytes: 0.", result.reason)
         self.assertNotIn("private-value-not-for-report", result.reason)
 
+    def test_timeout_cools_the_model_for_the_next_correction_without_cooling_the_provider(self):
+        task, _ = self.setup_task("timeout-fallback", "diagnostic-timeout")
+        settings = {"opencode_executable": sys.executable, "model_preferred": ["fixture/first"],
+                    "opencode_environment": {**os.environ, "XDG_CONFIG_HOME": "sandbox-profile"},
+                    "opencode_readonly": True}
+        catalog = [ModelInfo.from_payload(f"fixture/{name}", {
+            "id": name, "providerID": "fixture",
+            "cost": {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}},
+            "limit": {"context": 200000}, "capabilities": {"toolcall": True},
+        }, "verbose") for name in ("first", "second")]
+        fresh = DiscoveryResult(models=catalog, source="verbose", refreshed=True, command=[],
+                                refresh_error=None, attempted_refresh=True, discovered_at=utc_now())
+        runner = WorkerRunner(self.root / "state", timeout=1)
+        pool = OpenCodeModels(self.root / "health", "fixture", "fixture-profile", settings)
+        with patch("autodev.model_failover.discover_models", return_value=fresh) as discover:
+            initial = runner.execute(task, pool)
+            self.assertEqual((initial.status, initial.model), ("interrupted", "fixture/first"))
+            health = pool.health.load()
+            first = health["models"]["fixture/first"]
+            self.assertEqual(first["cooldown_reason"], "worker_timeout")
+            self.assertGreaterEqual(first["cooldown_seconds"], 300)
+            self.assertFalse(health.get("providers"))
+            self.assertNotIn("account_quota", health)
+            restarted_pool = OpenCodeModels(self.root / "health", "fixture", "fixture-profile", settings)
+            discover.return_value = replace(fresh, models=catalog[:1])
+            with self.assertRaises(ProviderUnavailable) as wait:
+                restarted_pool.select()
+            self.assertEqual(wait.exception.reason, "all_free_models_cooling")
+            discover.return_value = fresh
+            correction = replace(task, task_id="CORRECTION", objective="Read the fixture")
+            recovered = runner.execute(correction, restarted_pool)
+            self.assertEqual((recovered.status, recovered.model), ("succeeded", "fixture/second"))
+
     def test_read_only_worker_checkpoints_only_the_final_sanitized_answer(self):
         task, models = self.setup_task("capture", "capture-answer")
         models.settings.update({"capture_worker_answer": True, "opencode_readonly": True})

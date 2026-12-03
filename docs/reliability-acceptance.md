@@ -41,7 +41,7 @@ The installed product has not completed this acceptance program. The audit appli
 | 8. Versioned updates, backup and rollback | PARTIAL | Versioned payload, preserved data directory, release pointer, manual rollback and portable SQLite backup. A failing isolated startup probe restores the previous installed release. The local PowerShell fixture verifies the pointer swap and unchanged project data. Recovery after a later runtime failure and an external whole-process watchdog remain open. Interruption of actual Windows updates is untested. |
 | 9. Owner authorization and security | PARTIAL | Exact allowed code files, dedicated non-main branch, no automatic merges, scoped correction opt-in and fail-closed routing. No universal OS containment, all-channel secret filtering, structured authorization/escalation workflow or installed enforcement test for sensitive projects. A live trading environment is excluded from acceptance. |
 | 10. Installed Windows acceptance | PARTIAL | A live RC5 run proved diagnosis and correction dispatch for missing evidence. Both corrections were rejected and the sandbox branch remained unchanged. End-to-end acceptance is open. |
-| 11. Eight-hour endurance and metrics | NOT TESTED | No installed timed run or measured recovery, idle-time, expense or data-integrity result. |
+| 11. Eight-hour endurance and metrics | FAIL | Installed RC10 ran 28,801 seconds and cleared 12 of 21 samples. The first five controlled fault cases recovered. Sample 13 and both corrections timed out on the same free model; the scheduler remained blocked for 4 hours 19 minutes 39 seconds. SQLite integrity passed, with zero foreign-key errors and one send per reviewed request. The run does not establish continuous progress or additional API expenses. |
 | 12. Final sign-off | FAIL | Mandatory real-world acceptance and outstanding implementation requirements prevent product sign-off. |
 
 ### Lifecycle crosswalk and target gaps
@@ -81,8 +81,8 @@ Use an isolated Windows data directory and disposable repositories, code folders
 | AT-11 | NOT TESTED | Interrupt after Send; reconcile the same receipt ID before deciding on any retry. |
 | AT-12 | NOT TESTED | Select wrong conversation; record no leak and correct targeting when restored. |
 | AT-13 | NOT TESTED | Replay a task ID, including across service restart; collect exactly one execution record. |
-| AT-14 | PARTIAL | Installed RC7 restored a paused pending review with one recorded send attempt and receipt `7360224178`. Installed RC9 recognized and waited for live OpenCode worker `45988` after controller termination and verified its exit. The recovered task reached the supervisor but was rejected because no complete worker report was captured. The test stopped before successor approval. [Diagnosis receipt `7363421610`](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7363421610) |
-| AT-15 | NOT TESTED | Reboot Windows; verify startup, ownership, project mode and unresolved task state. |
+| AT-14 | PASS | Installed RC7 restored a paused pending review with one recorded send attempt. Installed RC10 recognized live OpenCode worker `45428` after controller termination, waited for its verified exit, and reported one guarded replay with a collected report follow-up. The sandbox harness passed and GitHub recorded approval of the recovered task and its successor. [Pending receipt](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7360224178) [Recovered task receipt](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7363682095) [Successor receipt](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7363713876) |
+| AT-15 | PASS | The installed RC10 harness observed a new Windows boot, started the isolated controller after sign-in, verified the same paused and unsent review, then verified exactly one send and the bound receipt after explicit resume. This run exercised post-sign-in startup and pending-review recovery. Automatic launch at sign-in and recovery of other project states remain unverified. [Review receipt](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7364028221) |
 | AT-16 | NOT TESTED | Force an unexpected outcome with no static transition; show scope-bounded authenticated correction and approval. |
 | AT-17 | PARTIAL | ChatGPT received the missing-evidence diagnosis without a commit and returned a bound rejection. Verify the same behavior for a controlled nonzero worker exit. |
 | AT-18 | NOT TESTED | Pause while work is available; verify no new launch after the pause point. |
@@ -97,7 +97,7 @@ Use an isolated Windows data directory and disposable repositories, code folders
 | AT-27 | NOT TESTED | Capture real ChatGPT usage limit and preserved queue that resumes after availability returns. |
 | AT-28 | NOT TESTED | Silently exit receipt worker and show detection plus automatic recovery. |
 | AT-29 | NOT TESTED | Change taskbar, window position, screen scale and resolution; capture exact matching conversation request. |
-| AT-30 | NOT TESTED | Complete the unattended endurance protocol and attach its event record and summary. |
+| AT-30 | FAIL | The RC10 run completed the elapsed-time requirement and recovered the injected worker failure, missing report, simulated publication interruption, SQLite contention, and supervisor restart. The standing plan stopped after sample 13 and both corrections timed out, leaving 9 samples uncleared. [Final diagnostic receipt](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7368242344) |
 
 ### Endurance record
 

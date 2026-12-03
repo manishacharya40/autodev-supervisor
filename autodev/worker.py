@@ -518,7 +518,12 @@ class WorkerRunner:
                 return save("interrupted", model_id, "operator_stop_needs_reconciliation")
             except WorkerTimedOut as exc:
                 finish_runtime()
-                return save("interrupted", model_id, str(exc))
+                result = save("interrupted", model_id, str(exc))
+                # The process has exited. Cool this model without replaying the interrupted task.
+                # A timeout alone does not establish an account quota or provider outage.
+                models.record_model_failure(model_id, upstream.ModelFailure(
+                    "worker_timeout", "OpenCode exceeded its execution deadline", source="worker"))
+                return result
             except subprocess.TimeoutExpired:
                 finish_runtime()
                 return save("interrupted", model_id, "worker_timeout_needs_reconciliation")
