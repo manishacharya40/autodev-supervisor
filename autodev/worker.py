@@ -214,12 +214,13 @@ def _draft_snapshot(task: WorkerTask, baseline: str) -> dict:
         if len(data) != info.st_size:
             raise ValueError("Cannot carry a draft that is changing")
         files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "mode": stat.S_IMODE(info.st_mode)}
-    ignored = subprocess.run(
-        ["git", "-C", str(checkout), "check-ignore", "--", *task.repair_paths],
-        capture_output=True, timeout=10,
-    )
-    if ignored.returncode != 1:
-        raise ValueError("Cannot carry a draft with ignored approved files")
+    if task.repair_paths:
+        ignored = subprocess.run(
+            ["git", "-C", str(checkout), "check-ignore", "--", *task.repair_paths],
+            capture_output=True, timeout=10,
+        )
+        if ignored.returncode != 1:
+            raise ValueError("Cannot carry a draft with ignored approved files")
     return {"baseline": baseline, "paths": list(task.repair_paths), "files": files}
 
 
@@ -305,7 +306,7 @@ class WorkerRunner:
         return WorkerResult(task, "review_queued", model)
 
     def _try_repair_snapshot(self, task: WorkerTask, baseline: str, generation: int | None) -> dict | None:
-        if not task.repair_paths or generation is None or generation != self.stop_generation(task.project_id):
+        if generation is None or generation != self.stop_generation(task.project_id):
             return None
         try:
             draft = _draft_snapshot(task, baseline)
@@ -397,6 +398,10 @@ class WorkerRunner:
                     if exited and models.settings.get("require_worker_report") is True:
                         return WorkerResult(task, "crashed", old["model"], "worker_crash_needs_reconciliation")
                     raise ValueError("Task already ran or needs crash reconciliation")
+                if old.get("report_recovery") == "started":
+                    detail = "The controller stopped during the bounded read-only report follow-up."
+                    return WorkerResult(task, "evidence_missing", old["model"], "worker_report_missing",
+                                        detail=detail)
                 recoveries += 1
         waiting_draft = None
         admitted_generation = self.stop_generation(task.project_id) if task.repair_paths else None
@@ -527,8 +532,10 @@ class WorkerRunner:
                                 model_id, f"OpenCode exit code {exit_code}")
                 if (exit_code == 0 and models.settings.get("require_worker_report") is True
                         and not (folder / WORKER_ANSWER).is_file()):
-                    draft = self._try_repair_snapshot(task, head, generation)
-                    if draft and draft["files"] and self.mode(task.project_id) == ProjectMode.RUNNING:
+                    read_only = models.settings.get("opencode_readonly") is True and not task.repair_paths
+                    draft = self._try_repair_snapshot(task, head, generation) if read_only or task.repair_paths else None
+                    if (draft and (read_only or draft["files"])
+                            and self.mode(task.project_id) == ProjectMode.RUNNING):
                         report_recovery = "started"
                         save("running", model_id)
                         run_started = None
@@ -557,18 +564,19 @@ class WorkerRunner:
 
     def _recover_report(self, task: WorkerTask, models: OpenCodeModels, path: Path, folder: Path,
                         model: str, generation: int, on_start: Callable[[int], None], draft: dict) -> bool:
-        """Collect one read-only worker report without replaying the edit task."""
+        """Collect one read-only report for the verified checkout snapshot."""
         evidence = folder / "report-recovery"
         evidence.mkdir()
+        scope = (f"Inspect only these approved files: {', '.join(task.repair_paths)}. " if task.repair_paths
+                 else "Inspect only tracked files relevant to the original read-only objective. ")
         prompt = (
             "Read-only evidence recovery. The previous worker ended without a written report. "
-            "Inspect the current contents of the exact approved files. Do not modify files or run commands. "
+            f"{scope}Do not modify files or run commands. "
             "Return a substantive plain-text report of the file contents relevant to the task, "
             "what you could directly verify, and anything still missing. "
             "Avoid copying full file contents or any sensitive values. "
             "Do not claim to have performed the earlier edits or run tests. "
             "End with your report in the final response.\n"
-            f"Approved files: {', '.join(task.repair_paths)}\n"
             f"Original objective, provided only as context: {task.objective}"
         )
         try:
@@ -617,7 +625,8 @@ class WorkerRunner:
             command[-1] += "\nAcceptance criteria. Report evidence for each item and flag gaps:\n"
             command[-1] += "\n".join(f"- {item}" for item in task.acceptance_criteria)
         if models.settings.get("require_worker_report") is True:
-            command[-1] += "\nReport actual work, checks and outcomes. Clearly identify checks you did not run."
+            command[-1] += ("\nAfter using any tools, give a substantive written final response with your "
+                            "actual work, checks and outcomes. Clearly identify checks you did not run.")
         if models.provider == "opencode" or models.settings.get("opencode_diagnostics") is True:
             command[1:1] = ["--print-logs", "--log-level", "INFO"]
         if resumed:

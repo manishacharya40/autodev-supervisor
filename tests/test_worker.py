@@ -33,15 +33,35 @@ assert config["permission"]["*"] == "deny"
 started = time.time()
 if sys.argv[-1].startswith("Read-only evidence recovery."):
     assert config["permission"]["edit"] == "deny"
-    assert Path("draft.txt").read_bytes() == b"tool-only edit"
+    if "test-read-only-empty-final" in sys.argv[-1]:
+        assert "Inspect only tracked files" in sys.argv[-1]
+        final_text = "I inspected the tracked fixture during this follow-up."
+    else:
+        assert Path("draft.txt").read_bytes() == b"tool-only edit"
+        final_text = "The approved draft file contains tool-only edit."
     if "test-missing-follow-up" not in sys.argv[-1]:
         for kind, part_type, fields in (
             ("step_start", "step-start", {}),
-            ("text", "text", {"id": "final", "text": "The approved draft file contains tool-only edit."}),
+            ("text", "text", {"id": "final", "text": final_text}),
             ("step_finish", "step-finish", {"reason": "stop"}),
         ):
             part = {"type": part_type, "messageID": "m", "sessionID": "s", **fields}
             print(json.dumps({"type": kind, "sessionID": "s", "part": part}))
+    sys.exit(0)
+if "test-read-only-empty-final" in sys.argv[-1]:
+    assert config["permission"]["edit"] == "deny"
+    if "test-dirty-checkout" in sys.argv[-1]:
+        Path("unexpected.txt").touch()
+    for message, kind, part_type, fields in (
+        ("m1", "step_start", "step-start", {}),
+        ("m1", "text", "text", {"id": "early", "text": "I will inspect the fixture."}),
+        ("m1", "tool_use", "tool", {}),
+        ("m1", "step_finish", "step-finish", {"reason": "tool-calls"}),
+        ("m2", "step_start", "step-start", {}),
+        ("m2", "step_finish", "step-finish", {"reason": "stop"}),
+    ):
+        part = {"type": part_type, "messageID": message, "sessionID": "s", **fields}
+        print(json.dumps({"type": kind, "sessionID": "s", "part": part}))
     sys.exit(0)
 if "test-tool-only-edit" in sys.argv[-1]:
     assert config["permission"]["edit"] == {"*": "deny", "draft.txt": "allow"}
@@ -241,6 +261,28 @@ class WorkerTests(unittest.TestCase):
         }}}
         diagnostic = _report_diagnostic(json.dumps(event).encode())
         self.assertEqual(diagnostic, "Worker emitted 0 nonempty text events. Tool outcomes: write permission error (1).")
+
+    def test_read_only_empty_final_requests_one_fresh_report_on_a_clean_checkout(self):
+        for suffix, expected, recovered in (("", "succeeded", "collected"),
+                                            (" test-missing-follow-up", "evidence_missing", "missing"),
+                                            (" test-dirty-checkout", "evidence_missing", None)):
+            with self.subTest(suffix=suffix):
+                task, models = self.setup_task(f"read-only-report-{expected}-{recovered}")
+                task = replace(task, objective="test-read-only-empty-final" + suffix)
+                models.settings.update(opencode_readonly=True, capture_worker_answer=True, require_worker_report=True)
+                result = self.runner.execute(task, models)
+                self.assertEqual(result.status, expected)
+                folder = self.root / "state" / task.project_id / task.task_id
+                saved = json.loads((folder / "checkpoint.json").read_bytes())
+                self.assertEqual(saved.get("report_recovery"), recovered)
+                self.assertEqual((folder / "report-recovery").is_dir(), recovered is not None)
+                answer = folder / "worker_answer.txt"
+                if recovered == "collected":
+                    self.assertIn("I inspected the tracked fixture during this follow-up.", answer.read_text())
+                    self.assertNotIn("I will inspect the fixture.", answer.read_text())
+                else:
+                    self.assertFalse(answer.exists())
+                models.select.assert_called_once()
 
     def test_authenticated_correction_preserves_draft_across_restart_and_publishes_once(self):
         net_task, _ = self.setup_task("repair")

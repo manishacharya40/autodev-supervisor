@@ -81,7 +81,7 @@ Use an isolated Windows data directory and disposable repositories, code folders
 | AT-11 | NOT TESTED | Interrupt after Send; reconcile the same receipt ID before deciding on any retry. |
 | AT-12 | NOT TESTED | Select wrong conversation; record no leak and correct targeting when restored. |
 | AT-13 | NOT TESTED | Replay a task ID, including across service restart; collect exactly one execution record. |
-| AT-14 | PARTIAL | Installed RC7 restored a paused pending review with one recorded send attempt and receipt `7360224178`. Installed RC8 recognized a live OpenCode worker after a controller restart and waited, but the Windows test timed out before the worker exited. Run the revised test with a bounded worker deadline and capture the original exit, any later launch and the independent receipts. |
+| AT-14 | PARTIAL | Installed RC7 restored a paused pending review with one recorded send attempt and receipt `7360224178`. Installed RC9 recognized and waited for live OpenCode worker `45988` after controller termination and verified its exit. The recovered task reached the supervisor but was rejected because no complete worker report was captured. The test stopped before successor approval. [Diagnosis receipt `7363421610`](https://github.com/manishacharya40/autodev-sandbox/issues/1#issuecomment-7363421610) |
 | AT-15 | NOT TESTED | Reboot Windows; verify startup, ownership, project mode and unresolved task state. |
 | AT-16 | NOT TESTED | Force an unexpected outcome with no static transition; show scope-bounded authenticated correction and approval. |
 | AT-17 | PARTIAL | ChatGPT received the missing-evidence diagnosis without a commit and returned a bound rejection. Verify the same behavior for a controlled nonzero worker exit. |
