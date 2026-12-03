@@ -18,6 +18,7 @@ from .desktop import WindowsDesktop
 from .github import GitHubReader, IssueReceiptReader, _repository, _safe_path
 from .handover import HandoverService
 from .model_failover import atomic_write_json
+from .opencode_models import OpenCodeModels, model_preferences, model_preferences_file, validate_ranking
 from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
 from .resources import resource_policy
 from .routing import CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, conversation_identity, desktop_lock
@@ -223,7 +224,8 @@ def handler_for(config: Path):
     action_token = secrets.token_urlsafe(32)
     control_paths = {f"/api/control/{action}": action for action in CONTROL_TRANSITIONS}
     local_actions = {"/api/projects", "/api/handover", "/api/handover/retry",
-                     "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources"}
+                     "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources",
+                     "/api/model-options", "/api/model-preferences"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -266,7 +268,7 @@ def handler_for(config: Path):
                 if self.path == "/api/export":
                     self._send(200, "application/zip", export_projects(config))
                     return
-                limit = 32768 if self.path == "/api/projects" else 512
+                limit = 32768 if self.path in {"/api/projects", "/api/model-preferences"} else 512
                 if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= limit:
                     raise ValueError("Invalid request")
                 body = json.loads(self.rfile.read(length))
@@ -304,6 +306,36 @@ def handler_for(config: Path):
         def _local_action(self, body):
             settings = json.loads(config.read_text(encoding="utf-8-sig"))
             root = (config.parent / settings["state"]).resolve()
+            if self.path in {"/api/model-options", "/api/model-preferences"}:
+                key = body["project"]
+                project = next((row for row in settings["projects"] if row["id"] == key), None)
+                if project is None or "opencode" not in project:
+                    raise ValueError("This project has no configured model provider.")
+                opencode = project["opencode"]
+                provider = opencode["provider"]
+                tasks = [entry["task_id"] for entry in project.get("approved_readonly_plan", [])]
+                if self.path == "/api/model-options":
+                    pool = OpenCodeModels(root / "model-health", provider, opencode["credential_profile"],
+                                          opencode["settings"])
+                    return {**pool.catalog(), **model_preferences(root, key), "tasks": tasks}
+                rankings = body["rankings"]
+                enabled = body["ollama_fallback"]
+                if type(enabled) is not bool or not isinstance(rankings, dict) or any(
+                        task != "" and task not in tasks for task in rankings):
+                    raise ValueError("Choose a project default or a task in the approved plan.")
+                updates = {task: validate_ranking(models, provider) for task, models in rankings.items()}
+                target = model_preferences_file(root, key)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with desktop_lock(target.with_suffix(".lock")):
+                    stored = model_preferences(root, key)
+                    stored["ollama_fallback"] = enabled
+                    for task, models in updates.items():
+                        if models:
+                            stored["rankings"][task] = models
+                        else:
+                            stored["rankings"].pop(task, None)
+                    atomic_write_json(target, stored)
+                return {"project": key}
             if self.path == "/api/resources":
                 policy = resource_policy(body)
                 with desktop_lock(config.with_suffix(".setup.lock")):

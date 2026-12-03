@@ -46,6 +46,22 @@ source files, credentials, checkout, processes or state with that installation.
 
 ## OpenCode model selection
 
+In the dashboard, open **Worker models** on a project. Pick a task or
+**Project default**, add available models, then move them up or down to set
+priority. An empty task ranking inherits the project default. A correction
+inherits the ranking of the task it corrects. Rankings affect subsequent
+worker launches and do not change the approved task plan.
+
+Enable **Allow downloaded Ollama models as fallback** to use a verified local
+model when no hosted free model is ready, or rank a local model first for an
+individual task. AutoDev only uses the machine's loopback Ollama endpoint,
+verifies that a model has downloaded weights and advertises tools and a
+64K context, and excludes cloud entries. Configure Ollama in local-only mode
+with a 64K context (`OLLAMA_NO_CLOUD=1` and `OLLAMA_CONTEXT_LENGTH=65536`)
+before relying on it for unattended work. First validate the chosen model on
+a representative task on the target machine. Local inference still depends on
+available memory and the task deadline.
+
 The model discovery, zero-cost eligibility, cooldown, and checkpoint routines
 come from `tools/supervisor_bridge/model_failover.py` at ATM Pro source commit
 `0a9acdab41cf73326b8cdf2e7186014af12c2d12`, Git blob

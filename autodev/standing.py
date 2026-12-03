@@ -79,6 +79,7 @@ class StandingPlan:
                                 recovery["carry_from"] = previous_task
                         return {
                             **recovery, "task_id": correction_id,
+                            "model_task_id": current,
                             "acceptance_criteria": entry.get("acceptance_criteria", []),
                             "objective": (
                                 f"{scope} Work only in this checkout and within the original objective. "

@@ -71,6 +71,22 @@
         <div class="controls"><button type="submit">Save limits</button><button type="button" data-close>Cancel</button></div>
       </form>
     </dialog>
+    <dialog id="model-dialog">
+      <form class="setup-form">
+        <h2>Worker models</h2>
+        <label>Task <select name="task" aria-label="Task"></select></label>
+        <p class="meta">Rank models from first choice to last. Unranked verified free models can still run. Tasks with no ranking use the project default.</p>
+        <ol class="model-ranking" aria-label="Ranked models"></ol>
+        <div class="model-picker">
+          <label>Available models <select aria-label="Available models" id="available-models"></select></label>
+          <button type="button" id="add-model">Add</button>
+        </div>
+        <label class="check-row"><input type="checkbox" name="ollama_fallback"> Allow downloaded Ollama models as fallback</label>
+        <p class="catalog-status meta" role="status"></p>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save model choices</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
   </main>
 </body>
 </html>

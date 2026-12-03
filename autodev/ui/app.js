@@ -6,6 +6,11 @@ const controlStatus = document.querySelector("#control-status");
 const projectDialog = document.querySelector("#project-dialog");
 const handoverDialog = document.querySelector("#handover-dialog");
 const resourceDialog = document.querySelector("#resource-dialog");
+const modelDialog = document.querySelector("#model-dialog");
+const taskPicker = modelDialog.querySelector("[name=task]");
+const modelPicker = modelDialog.querySelector("#available-models");
+const addModel = modelDialog.querySelector("#add-model");
+let modelEditor = null;
 let resourcePolicy = {};
 let controlToken = "";
 let actionPending = false;
@@ -94,7 +99,8 @@ function setupForm(dialog, path, transform) {
       await request(path, transform(Object.fromEntries(new FormData(form))));
       dialog.close();
       controlStatus.textContent = path === "/api/handover" ? "Handover prepared. Waiting for the new supervisor."
-        : path === "/api/resources" ? "Resource settings saved." : "Project saved.";
+        : path === "/api/resources" ? "Resource settings saved."
+        : path === "/api/model-preferences" ? "Model choices saved." : "Project saved.";
       await refresh();
     } catch (error) {
       status.textContent = error.message;
@@ -117,6 +123,89 @@ setupForm(projectDialog, "/api/projects", data => {
 setupForm(handoverDialog, "/api/handover", data => data);
 setupForm(resourceDialog, "/api/resources", data => Object.fromEntries(
   Object.entries(data).map(([name, value]) => [name, Number(value)])));
+setupForm(modelDialog, "/api/model-preferences", data => ({
+  project: modelEditor.project,
+  rankings: Object.fromEntries(modelEditor.changes),
+  ollama_fallback: data.ollama_fallback === "on"
+}));
+
+function renderModelRanking() {
+  const editor = modelEditor;
+  const task = taskPicker.value;
+  const order = editor.changes.get(task) ?? editor.rankings.get(task) ?? [];
+  const list = modelDialog.querySelector(".model-ranking");
+  list.replaceChildren(...order.map((name, position) => {
+    const item = node("li");
+    const row = node("div");
+    row.append(node("span", name, "model-name"));
+    for (const [label, destination] of [["Up", position - 1], ["Down", position + 1], ["Remove", null]]) {
+      const button = node("button", label);
+      button.type = "button";
+      button.setAttribute("aria-label", `${label} ${name}`);
+      button.disabled = destination !== null && (destination < 0 || destination >= order.length);
+      button.addEventListener("click", () => {
+        const next = order.slice();
+        next.splice(position, 1);
+        if (destination !== null) next.splice(destination, 0, name);
+        editor.changes.set(task, next);
+        renderModelRanking();
+        list.children[Math.min(destination ?? position, next.length - 1)]?.querySelector("button:not(:disabled)")?.focus();
+      });
+      row.append(button);
+    }
+    item.append(row);
+    return item;
+  }));
+  const prior = modelPicker.value;
+  const available = editor.catalog.filter(name => !order.includes(name));
+  modelPicker.replaceChildren(...available.map(name => new Option(name, name)));
+  if (available.includes(prior)) modelPicker.value = prior;
+  modelPicker.disabled = !available.length || order.length >= 24;
+  addModel.disabled = modelPicker.disabled;
+}
+
+taskPicker.addEventListener("change", renderModelRanking);
+addModel.addEventListener("click", () => {
+  const task = taskPicker.value;
+  const old = modelEditor.changes.get(task) ?? modelEditor.rankings.get(task) ?? [];
+  if (!modelPicker.value || old.includes(modelPicker.value) || old.length >= 24) return;
+  modelEditor.changes.set(task, [...old, modelPicker.value]);
+  renderModelRanking();
+});
+
+async function openModelEditor(project) {
+  const editor = {project: project.id, catalog: [], rankings: new Map(), changes: new Map()};
+  modelEditor = editor;
+  const form = modelDialog.querySelector("form");
+  const feedback = form.querySelector(".catalog-status");
+  const submit = form.querySelector("button[type=submit]");
+  const fallback = form.elements.ollama_fallback;
+  form.querySelector(".form-status").textContent = "";
+  feedback.textContent = "Checking model availability…";
+  submit.disabled = true;
+  fallback.disabled = true;
+  fallback.checked = false;
+  taskPicker.disabled = true;
+  taskPicker.replaceChildren(new Option("Project default", ""));
+  renderModelRanking();
+  modelDialog.showModal();
+  try {
+    const response = await request("/api/model-options", {project: project.id});
+    const data = await response.json();
+    if (modelEditor !== editor || !modelDialog.open) return;
+    editor.catalog = [...data.hosted, ...data.local];
+    editor.rankings = new Map(Object.entries(data.rankings));
+    fallback.checked = data.ollama_fallback;
+    taskPicker.append(...data.tasks.map(task => new Option(task, task)));
+    feedback.textContent = data.messages.join(" ");
+    fallback.disabled = false;
+    taskPicker.disabled = false;
+    submit.disabled = false;
+    renderModelRanking();
+  } catch (error) {
+    if (modelEditor === editor) feedback.textContent = error.message;
+  }
+}
 document.querySelector("#resource-settings").addEventListener("click", () => {
   for (const [name, value] of Object.entries(resourcePolicy)) {
     const input = resourceDialog.querySelector(`[name="${name}"]`);
@@ -263,6 +352,10 @@ function renderProject(project, open) {
     check.type = "button";
     check.addEventListener("click", () => setupCheck(project.id));
     actions.append(check);
+    const models = node("button", "Worker models");
+    models.type = "button";
+    models.addEventListener("click", () => openModelEditor(project));
+    actions.append(models);
     if (project.checkout_missing) {
       const restore = node("button", "Restore checkout");
       restore.type = "button";

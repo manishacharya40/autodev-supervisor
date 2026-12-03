@@ -43,7 +43,13 @@ dialog::backdrop { background:rgb(9 13 20 / .74); }
 .setup-form label { display:grid; gap:4px; font-size:.9rem; }
 .setup-form label.check-row { display:flex; align-items:center; gap:8px; }
 .setup-form .check-row input { width:auto; }
-.setup-form input,.setup-form textarea { box-sizing:border-box; width:100%; background:#101820; color:#edf2f5; border:1px solid #52627b; border-radius:5px; padding:8px; font:inherit; }
+.setup-form input,.setup-form textarea,.setup-form select { box-sizing:border-box; width:100%; background:#101820; color:#edf2f5; border:1px solid #52627b; border-radius:5px; padding:8px; font:inherit; }
+.model-ranking { display:grid; gap:8px; margin:0; padding-left:24px; }
+.model-ranking li > div { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.model-ranking .model-name { flex:1; min-width:140px; overflow-wrap:anywhere; }
+.model-ranking button { padding:4px 7px; }
+.model-picker { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:end; }
+.catalog-status:empty,.model-ranking:empty { display:none; }
 .form-status:empty { display:none; }
 .history { width:100%; margin-top:10px; border-collapse:collapse; font-size:.85rem; }
 .history td,.history th { text-align:left; padding:6px; border-bottom:1px solid #374150; overflow-wrap:anywhere; }

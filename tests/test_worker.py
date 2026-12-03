@@ -31,6 +31,11 @@ model = sys.argv[sys.argv.index("--model") + 1]
 assert config["model"] == config["small_model"] == model
 assert config["permission"]["*"] == "deny"
 started = time.time()
+if "check-local-provider" in sys.argv[-1]:
+    assert config["enabled_providers"] == ["ollama-local"]
+    assert config["provider"]["ollama-local"]["options"]["baseURL"] == "http://127.0.0.1:11434/v1"
+    assert config["permission"]["edit"] == "deny"
+    assert "127.0.0.1" in os.environ["NO_PROXY"].split(",")
 if sys.argv[-1].startswith("Read-only evidence recovery."):
     assert config["permission"]["edit"] == "deny"
     if "test-read-only-empty-final" in sys.argv[-1]:
@@ -184,6 +189,13 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(checkpoint["model_failures"][0]["model"], "fixture/first")
         self.assertGreater(checkpoint["worker_seconds"], 0)
         self.assertIsNotNone(checkpoint["started_at"])
+
+    def test_local_worker_launch_uses_loopback_and_preserves_read_only_permissions(self):
+        task, pool = self.setup_task("ollama-launch", "check-local-provider")
+        pool.select.return_value = (SimpleNamespace(qualified_id="ollama-local/qwen:4b"), "local_ollama")
+        pool.settings["opencode_readonly"] = True
+        result = self.runner.execute(task, pool)
+        self.assertEqual((result.status, result.model), ("succeeded", "ollama-local/qwen:4b"))
 
     def test_provider_wait_is_checkpointed_and_does_not_launch(self):
         task, models = self.setup_task("waiting")

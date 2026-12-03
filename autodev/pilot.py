@@ -17,7 +17,7 @@ from .desktop import WindowsDesktop
 from .github import Evidence, GitHubReader, IssueReceiptReader, _safe_path
 from .handover import HandoverService
 from .model_failover import atomic_write_json, redact_secrets, utc_now
-from .opencode_models import OpenCodeModels
+from .opencode_models import OpenCodeModels, model_preferences
 from .publication import publish_readonly
 from .resources import resource_blocker, resource_policy
 from .routing import Delivery, ProjectMode, ReviewRouter, desktop_lock
@@ -426,8 +426,16 @@ class Pilot:
         include_answer = (publish_evidence and project.get("publish_worker_answer") is True
                           and job.get("publish_worker_answer") is True)
         require_report = job.get("require_worker_report") is True
+        preferences = model_preferences(self.root, key)
+        model_settings = dict(config["settings"])
+        rankings = preferences["rankings"]
+        ranking = rankings.get(job.get("model_task_id", job["task_id"]), rankings.get(""))
+        if ranking:
+            model_settings["model_preferred"] = ranking
+        if preferences["ollama_fallback"]:
+            model_settings["ollama_fallback"] = True
         models = OpenCodeModels(self.root / "model-health", config["provider"], config["credential_profile"],
-                                {**config["settings"], "capture_worker_answer": include_answer or require_report,
+                                {**model_settings, "capture_worker_answer": include_answer or require_report,
                                  "require_worker_report": require_report,
                                  "opencode_readonly": publish_evidence and not paths})
         publisher = None

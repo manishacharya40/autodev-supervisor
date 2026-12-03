@@ -9,6 +9,8 @@ import zipfile
 
 from autodev.github import IssueReceiptReader
 from autodev.dashboard import snapshot
+from autodev.model_failover import atomic_write_json
+from autodev.opencode_models import model_preferences, model_preferences_file
 from autodev.portable import export_projects, import_projects, restore_checkout
 from autodev.routing import ReviewRouter
 from autodev.sandbox import sandbox_conversation
@@ -26,7 +28,7 @@ class PortableProjectTests(unittest.TestCase):
                        "conversation_url": sandbox_conversation(1, "demo"),
                        "receipts": {"repository": reader.repository, "issue": reader.issue,
                                     "author_id": reader.author_id, "app_id": reader.app_id},
-                       "opencode": {"settings": {"opencode_executable": "local-path",
+                       "opencode": {"provider": "opencode", "settings": {"opencode_executable": "local-path",
                                                  "opencode_environment": {"API_KEY": "private-test-value"}}}}
             origin.write_text(json.dumps({"state": "original", "projects": [project]}))
             restore.write_text(json.dumps({"state": "restored", "projects": []}))
@@ -34,6 +36,8 @@ class PortableProjectTests(unittest.TestCase):
             router.register("demo", "Demo", project["repository"], project["conversation_url"], reader.source)
             router.enqueue("demo", "TASK-1", "owner/repo", "a" * 40)
             router.record_dispatch("demo", "running", task_id="TASK-1")
+            preferences = {"ollama_fallback": True, "rankings": {"": ["opencode/free", "ollama-local/qwen:4b"]}}
+            atomic_write_json(model_preferences_file(root / "original", "demo"), preferences)
             work = root / "original/workers/demo/TASK-1"
             work.mkdir(parents=True)
             (work / "checkpoint.json").write_text("{}")
@@ -47,6 +51,7 @@ class PortableProjectTests(unittest.TestCase):
             history = snapshot(restore)["projects"][0]["supervisor"]["dispatch_activity"]
             self.assertEqual([(event["task_id"], event["state"]) for event in history], [("TASK-1", "running")])
             self.assertTrue((root / "restored/workers/demo/TASK-1/checkpoint.json").exists())
+            self.assertEqual(model_preferences(root / "restored", "demo"), preferences)
             with self.assertRaisesRegex(ValueError, "empty installation"):
                 import_projects(restore, bundle)
 

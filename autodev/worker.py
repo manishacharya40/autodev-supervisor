@@ -17,6 +17,7 @@ from typing import Iterable
 from urllib.parse import urlsplit
 
 from . import model_failover as upstream
+from . import ollama_models as ollama
 from .github import MAX_FILE, TransientGitHubError
 from .opencode_models import FREE_LIMIT_MESSAGE, OpenCodeModels
 from .process_identity import process_identity, stop_expired_worker
@@ -617,12 +618,18 @@ class WorkerRunner:
         edit_permission = "deny" if report_only or models.settings.get("opencode_readonly") is True else "allow"
         if task.repair_paths and edit_permission == "allow":
             edit_permission = {"*": "deny", **dict.fromkeys(task.repair_paths, "allow")}
+        provider, _, selected = model.partition("/")
         local_settings = {
-            "model": model, "small_model": model, "enabled_providers": [models.provider],
+            "model": model, "small_model": model, "enabled_providers": [provider],
             "permission": {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
                            "list": "allow", "edit": edit_permission, "external_directory": "deny"},
         }
         base_env = models.settings.get("opencode_environment", os.environ)
+        if provider == ollama.PROVIDER:
+            local_settings["provider"] = {provider: ollama.provider_config(selected)}
+            no_proxy = ",".join(filter(None, (base_env.get("NO_PROXY"), base_env.get("no_proxy"), "127.0.0.1")))
+            base_env = {**base_env, "NO_PROXY": no_proxy, "no_proxy": no_proxy,
+                        "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
         env = {**base_env, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
         command = [str(models.settings["opencode_executable"]), "run", "--dir", str(path),
                    "--model", model, "--format", "json", "--", task.objective]
@@ -632,7 +639,7 @@ class WorkerRunner:
         if models.settings.get("require_worker_report") is True:
             command[-1] += ("\nAfter using any tools, give a substantive written final response with your "
                             "actual work, checks and outcomes. Clearly identify checks you did not run.")
-        if models.provider == "opencode" or models.settings.get("opencode_diagnostics") is True:
+        if provider == "opencode" or models.settings.get("opencode_diagnostics") is True:
             command[1:1] = ["--print-logs", "--log-level", "INFO"]
         if resumed:
             command[-1] += "\nContinue from the existing worktree. Preserve partial changes and avoid repeating completed work."
@@ -645,7 +652,7 @@ class WorkerRunner:
 
             def check_free_usage_limit():
                 nonlocal diagnostic_tail
-                if models.provider != "opencode":
+                if provider != "opencode":
                     return None
                 for _ in range(8):
                     chunk = diagnostic.read(32768)
