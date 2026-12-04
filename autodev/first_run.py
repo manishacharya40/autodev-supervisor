@@ -76,7 +76,7 @@ class Verification:
             return
         settings = json.loads(config.read_bytes())
         binding = read_json(self.data / BINDING)
-        project = next(iter(settings["projects"]), None)
+        project = next((p for p in settings["projects"] if not p.get("brief_before_start")), None)
         if binding:
             project = next((row for row in settings["projects"]
                             if row["conversation_url"] == binding["conversation_url"]), None)

@@ -136,6 +136,11 @@ CREATE TABLE IF NOT EXISTS stop_requests (
     project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
     generation INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS supervisor_briefings (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'blocked', 'uncertain')),
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS standing_plans (
     project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
     digest TEXT NOT NULL
@@ -260,7 +265,7 @@ class ReviewRouter:
                 yield db
 
     def register(self, project_id: str, name: str, repository: str, conversation_url: str,
-                 receipt_source: str) -> None:
+                 receipt_source: str, *, brief_before_start: bool = False) -> None:
         if not TASK.fullmatch(project_id) or not name.strip() or not receipt_source.strip():
             raise ValueError("Project identity, name and trusted receipt source are required")
         if not REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
@@ -269,10 +274,41 @@ class ReviewRouter:
         with self.transaction() as db:
             self._check_unused_conversation(db, conversation_id)
             db.execute(
-                "INSERT INTO projects (project_id,name,repository,conversation_url,conversation_id,receipt_source) "
-                "VALUES (?,?,?,?,?,?)",
-                (project_id, name, repository.lower(), conversation_url, conversation_id, receipt_source),
+                "INSERT INTO projects (project_id,name,repository,conversation_url,conversation_id,receipt_source,paused) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (project_id, name, repository.lower(), conversation_url, conversation_id, receipt_source,
+                 ProjectMode.STOPPED if brief_before_start else ProjectMode.RUNNING),
             )
+            if brief_before_start:
+                db.execute("INSERT INTO supervisor_briefings VALUES (?, 'pending', ?)",
+                           (project_id, datetime.now(UTC).isoformat()))
+
+    def start_with_briefing(self, project_id: str, send: Callable[[str], Delivery], *,
+                            confirmed: bool = False, checked_unsent: bool = False) -> Delivery:
+        """Release a new project only after delivering its initial supervisor instructions."""
+        with desktop_lock(self.lock_path):
+            with self.transaction() as db:
+                row = db.execute("""
+                    SELECT conversation_url, paused, state
+                    FROM projects JOIN supervisor_briefings USING(project_id) WHERE project_id=?
+                """, (project_id,)).fetchone()
+                expected = {"uncertain"} if confirmed or checked_unsent else {"pending", "blocked"}
+                if row is None or row["paused"] != ProjectMode.STOPPED or row["state"] not in expected:
+                    raise ValueError("This supervisor briefing is no longer waiting for that action.")
+                if not confirmed:
+                    db.execute("UPDATE supervisor_briefings SET state='uncertain',updated_at=? WHERE project_id=?",
+                               (datetime.now(UTC).isoformat(), project_id))
+            # A crash during delivery leaves the project stopped and prevents an automatic resend.
+            outcome = Delivery.SUBMITTED if confirmed else send(row["conversation_url"])
+            with self.transaction() as db:
+                if outcome == Delivery.SUBMITTED:
+                    db.execute("DELETE FROM supervisor_briefings WHERE project_id=?", (project_id,))
+                    db.execute("UPDATE projects SET paused=? WHERE project_id=?", (ProjectMode.RUNNING, project_id))
+                    self._insert_dispatch(db, project_id, (None, "operator_start", None, None))
+                elif outcome == Delivery.BLOCKED_BEFORE_SEND:
+                    db.execute("UPDATE supervisor_briefings SET state='blocked',updated_at=? WHERE project_id=?",
+                               (datetime.now(UTC).isoformat(), project_id))
+            return outcome
 
     def enqueue(self, project_id: str, task_id: str, repository: str, evidence_commit: str, *,
                 failure: str | None = None) -> Review:
@@ -313,6 +349,9 @@ class ReviewRouter:
                 row = db.execute("SELECT paused FROM projects WHERE project_id=?", (project_id,)).fetchone()
                 if row is None:
                     raise ValueError("Unknown project")
+                if target == ProjectMode.RUNNING and db.execute(
+                        "SELECT 1 FROM supervisor_briefings WHERE project_id=?", (project_id,)).fetchone():
+                    continue
                 if required is None or row["paused"] == required:
                     db.execute("UPDATE projects SET paused=? WHERE project_id=?", (target, project_id))
                     if row["paused"] != target:
@@ -432,6 +471,8 @@ class ReviewRouter:
             row = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
             if row is None:
                 raise ValueError("Unknown project")
+            if db.execute("SELECT 1 FROM supervisor_briefings WHERE project_id=?", (project_id,)).fetchone():
+                raise ValueError("Start the primary supervisor before changing the active chat.")
             if overdue_only or from_chat_pool:
                 pending_handover = db.execute("""
                     SELECT 1 FROM handovers WHERE project_id=? AND activated_at IS NULL

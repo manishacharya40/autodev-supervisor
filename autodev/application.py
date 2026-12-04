@@ -53,7 +53,8 @@ def run(data: Path, *, open_browser: bool = True, phone_settings_data: Path | No
                         raw = config.read_bytes()
                         projects = json.loads(raw)["projects"]
                         if (verify_installation and setup_worker is None
-                                and (projects or (data / first_run.BINDING).exists())):
+                                and (any(not project.get("brief_before_start") for project in projects)
+                                     or (data / first_run.BINDING).exists())):
                             verification = first_run.Verification(data, read_json(release / first_run.FIXTURE), stop)
                             setup_worker = Thread(target=verification.run, args=(config,), name="autodev-first-run")
                             atomic_write_json(status, {"state": "verifying_installation"})

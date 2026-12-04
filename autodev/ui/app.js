@@ -20,6 +20,7 @@ let resourcePolicy = {};
 let controlToken = "";
 let actionPending = false;
 let refreshPending = false;
+const startingBriefings = new Set();
 const recoveryDialog = document.querySelector("#recovery-dialog");
 const recoveryReport = document.querySelector("#recovery-report");
 const recoveryFeedback = document.querySelector("#recovery-feedback");
@@ -117,7 +118,7 @@ function setupForm(dialog, path, transform) {
         : path === "/api/installation-chat" ? "Chat linked. Installation checks will start automatically."
         : path === "/api/resources" ? "Resource settings saved."
         : path === "/api/model-preferences" ? "Model choices saved."
-        : path === "/api/backup-chats" ? "Backup chats saved." : "Project saved.";
+        : path === "/api/backup-chats" ? "Backup chats saved." : "Project saved on hold. Open the primary chat before starting.";
       await refresh();
     } catch (error) {
       status.textContent = error.message;
@@ -463,6 +464,27 @@ function showHandoverNotice(notice) {
   shownHandoverNotices.add(notice.key);
 }
 
+async function startSupervisor(project, deliveryCheck) {
+  if (startingBriefings.has(project.id)) return;
+  startingBriefings.add(project.id);
+  controlStatus.textContent = "Starting the project…";
+  try {
+    const response = await request("/api/supervisor/start", {project:project.id, delivery_check:deliveryCheck});
+    const {delivery} = await response.json();
+    const messages = {
+      submitted: "Supervisor briefing delivered. The project is running.",
+      blocked: "Open the primary chat in ChatGPT Classic, then try again.",
+      uncertain: "Check the primary chat for the briefing before continuing."
+    };
+    controlStatus.textContent = messages[delivery] ?? "Check the primary chat before continuing.";
+  } catch (error) {
+    controlStatus.textContent = error.message;
+  } finally {
+    startingBriefings.delete(project.id);
+    await refresh();
+  }
+}
+
 function renderProject(project, open) {
   const item = node("article", null, "project");
   const info = node("div");
@@ -480,6 +502,7 @@ function renderProject(project, open) {
   const supervisor = node("div");
   supervisor.append(node("span", "ChatGPT supervisor", "label"));
   const state = project.supervisor;
+  const briefing = state?.briefing;
   const notice = handoverNotice(project);
   const review = state?.review;
   const handover = state?.handover;
@@ -489,6 +512,8 @@ function renderProject(project, open) {
   const receiptOverdue = ["submitted", "uncertain"].includes(review?.state)
     && Date.now() - new Date(review.updated_at).valueOf() > 5 * 60 * 1000;
   const supervisorState = !project.registered ? ["Setup needed", "wait"]
+    : briefing?.state === "uncertain" ? ["Check briefing delivery", "wait"]
+    : briefing ? ["Waiting for supervisor briefing", "wait"]
     : state.mode === "stopped" ? ["Stopped", "wait"]
     : state.mode === "paused" ? ["Paused", "wait"]
     : awaitingHandover ? [notice ? "Open backup chat" : "Handing over", "wait"]
@@ -497,6 +522,12 @@ function renderProject(project, open) {
     : receiptOverdue ? ["Review receipt overdue", "error"]
     : (supervisorLabels[review?.state] ?? ["No review recorded", ""]);
   supervisor.append(badge(supervisorState));
+  if (briefing) {
+    const guidance = briefing.state === "uncertain"
+      ? "Check the primary chat for the start message. Confirm if you see it, or retry after checking that it is absent."
+      : "Open the primary chat in ChatGPT Classic. Start with briefing will release the hold and explain the workflow.";
+    supervisor.append(node("p", guidance, "meta"));
+  }
   if (review?.task_id) supervisor.append(node("p", review.task_id, "meta"));
   if (notice) {
     supervisor.append(node("p", notice.message, "meta"));
@@ -533,11 +564,29 @@ function renderProject(project, open) {
     const available = state.mode === "stopped" ? [["start", "Start"]]
       : [[state.mode === "paused" ? "resume" : "pause", state.mode === "paused" ? "Resume" : "Pause"],
          ["stop", "Stop"]];
-    renderControls(actions, available, project.id);
+    if (briefing) {
+      const uncertain = briefing.state === "uncertain";
+      const choices = uncertain ? [["delivered", "Confirm briefing delivered"], ["absent", "Retry after checking"]]
+        : [["", "Start with briefing"]];
+      for (const [choice, label] of choices) {
+        const button = node("button", label);
+        button.type = "button";
+        button.disabled = startingBriefings.has(project.id);
+        button.addEventListener("click", () => {
+          if (choice === "delivered" && !window.confirm("Do you see the AutoDev start message in the primary chat?")) return;
+          if (choice === "absent" && !window.confirm("Have you checked that the AutoDev start message is absent from the primary chat?")) return;
+          button.disabled = true;
+          startSupervisor(project, choice);
+        });
+        actions.append(button);
+      }
+    } else {
+      renderControls(actions, available, project.id);
+    }
     const handoverButton = node("button", awaitingHandover && handover.delivery === "blocked" ?
       "Retry handover" : "Change supervisor");
     handoverButton.type = "button";
-    handoverButton.disabled = awaitingHandover && handover.delivery !== "blocked";
+    handoverButton.disabled = Boolean(briefing) || (awaitingHandover && handover.delivery !== "blocked");
     handoverButton.addEventListener("click", async () => {
       if (awaitingHandover) {
         try {

@@ -270,6 +270,11 @@ def needed_alerts(snapshot: dict, now: datetime):
             yield f"installation:{check}", "An AutoDev installation check failed. Open Installation checks for details."
     for project in projects:
         state = project.get("supervisor")
+        briefing = (state or {}).get("briefing") or {}
+        if briefing.get("state") == "blocked" or (
+                briefing.get("state") == "uncertain" and _overdue(briefing.get("updated_at"), now)):
+            yield (f"{project['id']}:briefing:{briefing['state']}",
+                   "AutoDev needs you to check the primary ChatGPT chat before the project can start.")
         if not state or state["mode"] != "running":
             continue
         key = project["id"]

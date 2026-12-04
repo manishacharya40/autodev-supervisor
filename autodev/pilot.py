@@ -90,7 +90,7 @@ class Pilot:
                         or not self.router.has_conversation_binding(identifier, identity[2])):
                     raise ValueError("Project binding changed since registration")
                 continue
-            self.router.register(identifier, *identity)
+            self.router.register(identifier, *identity, brief_before_start=project.get("brief_before_start") is True)
 
     def queue(self, project_id: str, task_id: str, commit: str):
         project = self.projects[project_id]

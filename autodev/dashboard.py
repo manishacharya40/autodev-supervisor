@@ -29,6 +29,7 @@ from .routing import (
     desktop_lock,
 )
 from .standing import StandingPlan
+from .supervisor_briefing import startup_prompt
 
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -86,6 +87,9 @@ def _read_reviews(database: Path, *, manual_backups: bool = True) -> dict:
         has_delivery_time = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='handover_delivery_times'"
         ).fetchone() is not None
+        has_briefings = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='supervisor_briefings'"
+        ).fetchone() is not None
         result = {}
         for project in db.execute("SELECT project_id,repository,conversation_url,generation,paused FROM projects"):
             key = project["project_id"]
@@ -139,6 +143,12 @@ def _read_reviews(database: Path, *, manual_backups: bool = True) -> dict:
                 "dispatch_activity": dispatch_activity,
                 "backup_chats": ReviewRouter.chat_pool(db, key, project["generation"]) if has_chat_pools else None,
             }
+            if has_briefings:
+                briefing = db.execute(
+                    "SELECT state,updated_at FROM supervisor_briefings WHERE project_id=?", (key,)
+                ).fetchone()
+                if briefing:
+                    result[key]["briefing"] = dict(briefing)
         return result
 
 
@@ -173,6 +183,7 @@ def snapshot(config: Path, *, include_canvas: bool = True, phone_settings_data: 
             "repository": actual["repository"] if actual else project["repository"],
             "branch": project["branch"], "conversation_url": conversation,
             "registered": actual is not None,
+            "brief_before_start": project.get("brief_before_start") is True,
             "chatgpt_project_url": f"https://chatgpt.com{chat_project}/project" if chat_project else None,
             "supervisor": actual,
             "dispatch": dispatch,
@@ -258,7 +269,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                      "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources",
                      "/api/model-options", "/api/model-preferences", "/api/chatgpt-project", "/api/backup-chats",
                      "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat",
-                     "/api/diagnostics", "/api/support/send"}
+                     "/api/diagnostics", "/api/support/send", "/api/supervisor/start"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -268,7 +279,8 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
             if self.path == "/api/status":
                 try:
                     current = snapshot(config, phone_settings_data=alerts_data)
-                    link_needed = (verify_installation and not current["projects"]
+                    link_needed = (verify_installation and not current["installation_verification"]
+                                   and not any(not p["brief_before_start"] for p in current["projects"])
                                    and not (config.parent / first_run.BINDING).exists())
                     payload = json.dumps({**current, "installation_chat_needed": link_needed,
                                           "control_token": action_token}).encode()
@@ -396,8 +408,12 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     raise ValueError("This build does not run installation checks.")
                 with desktop_lock(config.with_suffix(".setup.lock")):
                     current = json.loads(config.read_bytes())
-                    if current["projects"]:
+                    if any(not row.get("brief_before_start") for row in current["projects"]):
                         raise ValueError("Installation verification already uses your linked project chat.")
+                    _, identifier = conversation_identity(body["conversation_url"])
+                    if any(conversation_identity(row["conversation_url"])[1] == identifier
+                           for row in current["projects"]):
+                        raise ValueError("Use a separate chat for the installation checks.")
                     first_run.link(config.parent, body.get("conversation_url"))
                 return {"linked": True}
             if self.path == "/api/chatgpt-project":
@@ -486,7 +502,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                             or chatgpt_project_identity(selected) != conversation_identity(project["conversation_url"])[0]):
                         raise ValueError("The review conversation must belong to the selected ChatGPT Project")
                     project["chatgpt_project_url"] = selected
-                project.update(repository=repository, evidence_root="exchange",
+                project.update(repository=repository, evidence_root="exchange", brief_before_start=True,
                                receipts={"repository": reader.repository, "issue": reader.issue,
                                          "author_id": reader.author_id, "app_id": reader.app_id},
                                opencode={"provider": body["provider"], "credential_profile": body["credential_profile"],
@@ -527,7 +543,8 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                            for p in settings["projects"]):
                         raise ValueError("Project ID, conversation and checkout must be unique.")
                     router = ReviewRouter(root / "reviews.sqlite3")
-                    router.register(key, project["name"], repository, project["conversation_url"], reader.source)
+                    router.register(key, project["name"], repository, project["conversation_url"], reader.source,
+                                    brief_before_start=True)
                     if conversation_identity(project["conversation_url"])[0]:
                         router.set_backup_chats(key, [])
                     settings["projects"].append(project)
@@ -538,6 +555,16 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
             if project is None:
                 raise ValueError("Project is not configured.")
             router = ReviewRouter(root / "reviews.sqlite3")
+            if self.path == "/api/supervisor/start":
+                choice = body.get("delivery_check", "")
+                if choice not in {"", "delivered", "absent"}:
+                    raise ValueError("Choose the observed briefing delivery status.")
+                desktop = WindowsDesktop(lambda _: "")
+                result = router.start_with_briefing(
+                    key, lambda url: desktop.send_text(url, startup_prompt(project), require_active=True),
+                    confirmed=choice == "delivered", checked_unsent=choice == "absent",
+                )
+                return {"delivery": result.value}
             if self.path == "/api/handover/retry":
                 router.retry_handover(key)
             elif self.path == "/api/review/retry":

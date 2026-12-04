@@ -9,6 +9,7 @@ from .desktop import WindowsDesktop
 from .github import GitHubReader, IssueReceiptReader, _json
 from .model_failover import atomic_write_text
 from .routing import Delivery, Handover, ReviewRouter, desktop_lock
+from .supervisor_briefing import WORKFLOW
 
 ACK = re.compile(r"(?:^|\n)```autodev-handover\r?\n(.*?)\r?\n```[ \t]*$", re.DOTALL)
 MAX_SNAPSHOT_BYTES = 16000
@@ -64,6 +65,9 @@ class HandoverService:
             "Copy the final fenced block exactly to the end of the GitHub comment. "
             "Keep the fence label autodev-handover and include only the challenge and snapshot fields. "
             "Place any explanation above the block.\n\n"
+            "AutoDev keeps the prior supervisor binding until this handover is acknowledged. "
+            "After activation, continue with the next review AutoDev sends.\n\n"
+            f"{WORKFLOW}"
             f"{record}\n\n```autodev-handover\n{acknowledgment}\n```"
         )
         name = self.router.backup_chat_name(handover.project_id, handover.conversation_url)

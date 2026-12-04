@@ -72,6 +72,12 @@ exact private ChatGPT conversation URL. AutoDev verifies that route before
 submitting an instruction. ChatGPT Desktop and GitHub sign-in remain separate
 local authentication steps.
 
+New projects created in the dashboard wait on hold. Give the primary chat
+your software requirements, leave it open in ChatGPT Classic, and choose
+**Start with briefing**. AutoDev sends the workflow and the start instruction
+before it dispatches the first approved task. Backup chats receive the
+workflow and the current project record when they are selected for handover.
+
 The approved plan is optional. The first entry starts the plan and each
 verified receipt selects the next configured entry. A rejection can route to
 a later pre-approved correction. A withhold stops that project's plan and
