@@ -1,10 +1,11 @@
 """Persist project-scoped reviews and serialize access to an interactive adapter."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
+import json
 import os
 from pathlib import Path
 import re
@@ -14,9 +15,11 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 CONVERSATION = re.compile(r"https://chatgpt\.com(?P<project>/g/g-p-[A-Za-z0-9-]+)?/c/(?P<id>[0-9a-f-]{36})")
+CHATGPT_PROJECT = re.compile(r"https://chatgpt\.com(?P<project>/g/g-p-[A-Za-z0-9-]+)/project")
 REPOSITORY = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+REVIEW_REQUEST_PREFIX = "ar2-"
 
 
 class ProjectMode(IntEnum):
@@ -50,6 +53,10 @@ class Review:
     generation: int
     receipt_source: str
     failure: str | None = None
+
+    @property
+    def uses_legacy_receipt(self) -> bool:
+        return not self.request_id.startswith(REVIEW_REQUEST_PREFIX)
 
 
 @dataclass(frozen=True)
@@ -105,6 +112,13 @@ def conversation_identity(url: str) -> tuple[str | None, str]:
     if str(UUID(identifier)) != identifier:
         raise ValueError("Conversation identifier must be a canonical UUID")
     return match["project"], identifier
+
+
+def chatgpt_project_identity(url: str) -> str:
+    match = CHATGPT_PROJECT.fullmatch(url)
+    if match is None:
+        raise ValueError("Enter the ChatGPT Project URL ending in /project")
+    return match["project"]
 
 
 SCHEMA = """
@@ -163,11 +177,35 @@ CREATE TABLE IF NOT EXISTS handover_deliveries (
     PRIMARY KEY(project_id, generation),
     FOREIGN KEY(project_id, generation) REFERENCES handovers(project_id, generation)
 );
+CREATE TABLE IF NOT EXISTS handover_delivery_times (
+    project_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, generation),
+    FOREIGN KEY(project_id, generation) REFERENCES handovers(project_id, generation)
+);
 CREATE TABLE IF NOT EXISTS events (
     sequence INTEGER PRIMARY KEY,
     recorded_at TEXT NOT NULL,
     request_id TEXT NOT NULL REFERENCES reviews(request_id),
     state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS retired_review_requests (
+    request_id TEXT PRIMARY KEY,
+    replacement_request_id TEXT NOT NULL UNIQUE,
+    review_json TEXT NOT NULL,
+    events_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_creation_attempts (
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    generation INTEGER NOT NULL,
+    conversation_url TEXT,
+    PRIMARY KEY(project_id, generation)
+);
+CREATE TABLE IF NOT EXISTS backup_chat_pools (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+    chats TEXT NOT NULL,
+    full_generation INTEGER
 );
 CREATE TABLE IF NOT EXISTS dispatch_events (
     sequence INTEGER PRIMARY KEY,
@@ -251,7 +289,8 @@ class ReviewRouter:
                 if (prior["evidence_commit"], prior["failure"]) != (evidence_commit, failure):
                     raise ValueError("A different evidence commit already owns this task ID")
                 return self._review(prior)
-            review = Review(uuid4().hex, project_id, task_id, project["repository"], evidence_commit,
+            review = Review(REVIEW_REQUEST_PREFIX + uuid4().hex, project_id, task_id,
+                            project["repository"], evidence_commit,
                             project["conversation_url"], project["generation"], project["receipt_source"], failure)
             db.execute(
                 "INSERT INTO reviews (request_id,project_id,task_id,repository,evidence_commit,conversation_url,"
@@ -304,6 +343,10 @@ class ReviewRouter:
                     SELECT r.* FROM reviews r JOIN projects p USING(project_id)
                     WHERE (r.state='queued' OR (r.state='blocked' AND r.send_attempts BETWEEN 1 AND 3))
                     AND r.send_after<=? AND p.paused=0 AND r.generation=p.generation
+                    AND NOT EXISTS (
+                        SELECT 1 FROM backup_chat_pools b WHERE b.project_id=r.project_id
+                            AND b.full_generation=r.generation
+                    )
                     AND NOT EXISTS (
                         SELECT 1 FROM handovers h WHERE h.project_id=r.project_id AND h.activated_at IS NULL
                     )
@@ -372,15 +415,16 @@ class ReviewRouter:
             self._transition(db, receipt.review.request_id, "reviewed")
             return True
 
-    def retry_known_block(self, request_id: str) -> None:
+    def retry_known_block(self, request_id: str, *, project_id: str | None = None) -> None:
         with self.transaction() as db:
-            row = db.execute("SELECT state FROM reviews WHERE request_id=?", (request_id,)).fetchone()
-            if row is None or row["state"] != "blocked":
+            row = db.execute("SELECT state,project_id FROM reviews WHERE request_id=?", (request_id,)).fetchone()
+            if row is None or row["state"] != "blocked" or (project_id is not None and row["project_id"] != project_id):
                 raise ValueError("Only a verified pre-send block can be retried")
             db.execute("UPDATE reviews SET send_attempts=0,send_after=0 WHERE request_id=?", (request_id,))
             self._transition(db, request_id, "queued")
 
-    def prepare_handover(self, project_id: str, conversation_url: str, snapshot_digest: str) -> Handover:
+    def prepare_handover(self, project_id: str, conversation_url: str, snapshot_digest: str, *,
+                         overdue_only: bool = False, from_chat_pool: bool = False) -> Handover | None:
         next_project, next_id = conversation_identity(conversation_url)
         if not re.fullmatch(r"[0-9a-f]{64}", snapshot_digest):
             raise ValueError("A SHA-256 handover snapshot is required")
@@ -388,13 +432,34 @@ class ReviewRouter:
             row = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
             if row is None:
                 raise ValueError("Unknown project")
+            if overdue_only or from_chat_pool:
+                pending_handover = db.execute("""
+                    SELECT 1 FROM handovers WHERE project_id=? AND activated_at IS NULL
+                """, (project_id,)).fetchone()
+                if row["paused"] or pending_handover:
+                    return None
+                if from_chat_pool:
+                    pool = self.chat_pool(db, project_id, row["generation"])
+                    if not pool or not pool["full"] or not pool["available"]:
+                        return None
+                    if pool["available"][0]["url"] != conversation_url:
+                        return None
+                elif not self._overdue_reviews(db, project_id):
+                    return None
             current_project, _ = conversation_identity(row["conversation_url"])
             if next_project is None or next_project != current_project:
                 raise ValueError("Handover requires a new conversation in the same verified project")
-            pending = db.execute("SELECT 1 FROM reviews WHERE project_id=? AND state!='reviewed'",
-                                 (project_id,)).fetchone()
+            pending = db.execute("""
+                SELECT 1 FROM reviews r WHERE r.project_id=? AND r.state!='reviewed'
+                AND (NOT ? OR r.state NOT IN ('queued','blocked'))
+                AND NOT (r.state='uncertain' AND EXISTS (
+                    SELECT 1 FROM events e WHERE e.request_id=r.request_id AND e.state='receipt_deadline_exceeded'
+                ))
+            """, (project_id, from_chat_pool)).fetchone()
             if pending is not None:
-                raise ValueError("Finish or reconcile existing reviews before this prototype handover")
+                if from_chat_pool:
+                    return None
+                raise ValueError("Finish pending reviews or wait for the receipt deadline before handover")
             self._check_unused_conversation(db, next_id)
             handover = Handover(project_id, row["generation"] + 1, conversation_url, snapshot_digest,
                                 uuid4().hex, row["receipt_source"])
@@ -406,6 +471,132 @@ class ReviewRouter:
             )
             return handover
 
+    @staticmethod
+    def _overdue_reviews(db: sqlite3.Connection, project_id: str) -> list[sqlite3.Row]:
+        return db.execute("""
+            SELECT r.* FROM reviews r WHERE r.project_id=? AND r.state='uncertain'
+            AND EXISTS (SELECT 1 FROM events e WHERE e.request_id=r.request_id
+                        AND e.state='receipt_deadline_exceeded')
+        """, (project_id,)).fetchall()
+
+    def needs_backup_handover(self, project_id: str) -> bool:
+        with closing(sqlite3.connect(self.database, timeout=3)) as db:
+            running = db.execute("""
+                SELECT 1 FROM projects p WHERE p.project_id=? AND p.paused=0 AND NOT EXISTS (
+                    SELECT 1 FROM handovers h WHERE h.project_id=p.project_id AND h.activated_at IS NULL
+                )
+            """, (project_id,)).fetchone()
+            return running is not None and bool(self._overdue_reviews(db, project_id))
+
+    @staticmethod
+    def chat_pool(db: sqlite3.Connection, project_id: str, generation: int) -> dict | None:
+        row = db.execute("SELECT chats,full_generation FROM backup_chat_pools WHERE project_id=?",
+                         (project_id,)).fetchone()
+        if row is None:
+            return None
+        used = {item[0] for item in db.execute(
+            "SELECT conversation_id FROM handovers WHERE project_id=?", (project_id,))}
+        chats = json.loads(row[0])
+        available = [chat for chat in chats if conversation_identity(chat["url"])[1] not in used]
+        return {"full": row[1] == generation, "available": available, "used_count": len(chats) - len(available)}
+
+    def set_backup_chats(self, project_id: str, chats: list[dict]) -> None:
+        if not isinstance(chats, list) or len(chats) > 5:
+            raise ValueError("Select up to five backup chats.")
+        with self.transaction() as db:
+            row = db.execute("SELECT conversation_url FROM projects WHERE project_id=?", (project_id,)).fetchone()
+            if row is None:
+                raise ValueError("Project is not registered.")
+            project, _ = conversation_identity(row["conversation_url"])
+            if project is None:
+                raise ValueError("The primary chat must belong to a ChatGPT Project.")
+            pool = db.execute("SELECT chats FROM backup_chat_pools WHERE project_id=?", (project_id,)).fetchone()
+            used = {item[0] for item in db.execute(
+                "SELECT conversation_id FROM handovers WHERE project_id=?", (project_id,))}
+            retained = [chat for chat in json.loads(pool[0]) if conversation_identity(chat["url"])[1] in used] if pool else []
+            reserved = {conversation_identity(chat["url"])[1]
+                        for row in db.execute("SELECT chats FROM backup_chat_pools WHERE project_id!=?", (project_id,))
+                        for chat in json.loads(row[0])}
+            selected = []
+            seen = set()
+            names = {chat["name"].casefold() for chat in retained}
+            for chat in chats:
+                if (not isinstance(chat, dict) or set(chat) != {"name", "url"}
+                        or not isinstance(chat["name"], str) or not 1 <= len(chat["name"].strip()) <= 120
+                        or not isinstance(chat["url"], str)):
+                    raise ValueError("Each backup needs a chat name and conversation URL.")
+                target, identifier = conversation_identity(chat["url"])
+                if target != project:
+                    raise ValueError("Each backup must belong to the same ChatGPT Project.")
+                if identifier in seen or identifier in reserved:
+                    raise ValueError("Each backup chat must be selected once.")
+                self._check_unused_conversation(db, identifier)
+                name = chat["name"].strip()
+                if name.casefold() in names:
+                    raise ValueError("Give each backup chat a different name.")
+                seen.add(identifier)
+                names.add(name.casefold())
+                selected.append({"name": name, "url": chat["url"]})
+            db.execute("""
+                INSERT INTO backup_chat_pools(project_id,chats) VALUES (?,?)
+                ON CONFLICT(project_id) DO UPDATE SET chats=excluded.chats
+            """, (project_id, json.dumps(retained + selected)))
+
+    def backup_chat_name(self, project_id: str, url: str) -> str:
+        with closing(sqlite3.connect(self.database, timeout=3)) as db:
+            return self.read_backup_chat_name(db, project_id, url)
+
+    @staticmethod
+    def read_backup_chat_name(db: sqlite3.Connection, project_id: str, url: str) -> str:
+        row = db.execute("SELECT chats FROM backup_chat_pools WHERE project_id=?", (project_id,)).fetchone()
+        return next((chat["name"] for chat in json.loads(row[0]) if chat["url"] == url), "") if row else ""
+
+    def backup_chat_candidates(self) -> list[dict]:
+        with closing(sqlite3.connect(self.database, timeout=3)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("""
+                SELECT p.project_id,p.conversation_url,p.generation,b.full_generation
+                FROM projects p JOIN backup_chat_pools b USING(project_id)
+                WHERE p.paused=0
+                AND NOT EXISTS (SELECT 1 FROM handovers h WHERE h.project_id=p.project_id AND h.activated_at IS NULL)
+                AND (b.full_generation=p.generation OR EXISTS (
+                    SELECT 1 FROM reviews r WHERE r.project_id=p.project_id
+                    AND r.state IN ('queued','blocked','submitted','uncertain')
+                ))
+            """).fetchall()
+            return [{**dict(row), "pool": self.chat_pool(db, row["project_id"], row["generation"])} for row in rows]
+
+    def mark_chat_full(self, project_id: str, generation: int) -> bool:
+        with self.transaction() as db:
+            return db.execute("""
+                UPDATE backup_chat_pools SET full_generation=? WHERE project_id=?
+                AND EXISTS (SELECT 1 FROM projects p WHERE p.project_id=? AND p.generation=? AND p.paused=0)
+            """, (generation, project_id, project_id, generation)).rowcount == 1
+
+    def reserve_chat_creation(self, project_id: str, generation: int) -> bool:
+        with self.transaction() as db:
+            if not self._overdue_reviews(db, project_id):
+                return False
+            return db.execute("""
+                INSERT OR IGNORE INTO chat_creation_attempts(project_id, generation)
+                SELECT project_id, generation FROM projects
+                WHERE project_id=? AND generation=? AND paused=0
+            """, (project_id, generation)).rowcount == 1
+
+    def remember_created_chat(self, project_id: str, generation: int, conversation: str) -> None:
+        with self.transaction() as db:
+            db.execute("""
+                UPDATE chat_creation_attempts SET conversation_url=?
+                WHERE project_id=? AND generation=? AND conversation_url IS NULL
+            """, (conversation, project_id, generation))
+
+    def created_chat(self, project_id: str, generation: int) -> str | None:
+        with closing(sqlite3.connect(self.database, timeout=3)) as db:
+            row = db.execute("""
+                SELECT conversation_url FROM chat_creation_attempts WHERE project_id=? AND generation=?
+            """, (project_id, generation)).fetchone()
+            return row[0] if row is not None else None
+
     def activate_handover(self, acknowledgment: Handover, source: str) -> None:
         with desktop_lock(self.lock_path), self.transaction() as db:
             row = db.execute("SELECT * FROM handovers WHERE project_id=? AND generation=? AND activated_at IS NULL",
@@ -415,11 +606,34 @@ class ReviewRouter:
                     != (acknowledgment.conversation_url, acknowledgment.snapshot_digest,
                         acknowledgment.challenge, acknowledgment.receipt_source)):
                 raise ValueError("Handover acknowledgment does not match the pending binding")
+            # A late receipt may already have closed the old review. Only
+            # unresolved, overdue reviews still need a replacement request.
+            for review in self._overdue_reviews(db, row["project_id"]):
+                previous = review["request_id"]
+                replacement = REVIEW_REQUEST_PREFIX + uuid4().hex
+                history = [dict(event) for event in db.execute("""
+                    SELECT recorded_at, state FROM events WHERE request_id=? ORDER BY sequence
+                """, (previous,))]
+                db.execute("INSERT INTO retired_review_requests VALUES (?, ?, ?, ?)", (
+                    previous, replacement, json.dumps(dict(review)), json.dumps(history),
+                ))
+                db.execute("DELETE FROM events WHERE request_id=?", (previous,))
+                db.execute("""
+                    UPDATE reviews SET request_id=?, state='queued', send_attempts=0, send_after=0
+                    WHERE request_id=?
+                """, (replacement, previous))
+                self._event(db, replacement, "handover_requeued")
             db.execute("UPDATE projects SET conversation_url=?, conversation_id=?, generation=? WHERE project_id=?",
                        (row["conversation_url"], row["conversation_id"], row["generation"], row["project_id"]))
             db.execute("UPDATE handovers SET activated_at=? WHERE project_id=? AND generation=?",
                        (datetime.now(UTC).isoformat(timespec="milliseconds"), row["project_id"], row["generation"]))
-            # Tasks completed while dispatch was paused have never been sent.
+            pool = self.chat_pool(db, row["project_id"], row["generation"] - 1)
+            if pool and pool["full"]:
+                for review in db.execute("SELECT request_id FROM reviews WHERE project_id=? AND state='blocked'",
+                                         (row["project_id"],)).fetchall():
+                    db.execute("UPDATE reviews SET send_attempts=0,send_after=0 WHERE request_id=?", (review[0],))
+                    self._transition(db, review[0], "queued")
+            # Move unsent and replacement requests onto the acknowledged route.
             db.execute("UPDATE reviews SET conversation_url=?, generation=? WHERE project_id=? AND state='queued'",
                        (row["conversation_url"], row["generation"], row["project_id"]))
 
@@ -428,19 +642,34 @@ class ReviewRouter:
         return Handover(*(row[key] for key in ("project_id", "generation", "conversation_url",
                                                "snapshot_digest", "challenge", "receipt_source")))
 
-    def claim_handover(self) -> Handover | None:
+    def claim_handover(self, *, backup_ready: Callable[[str], bool] | None = None) -> Handover | None:
         """Called with the desktop lock held."""
         with self.transaction() as db:
             db.execute("UPDATE handover_deliveries SET state='uncertain' WHERE state='sending'")
-            row = db.execute("""
+            rows = db.execute("""
                 SELECT h.* FROM handovers h LEFT JOIN handover_deliveries d USING(project_id, generation)
-                WHERE h.activated_at IS NULL AND d.state IS NULL ORDER BY h.project_id LIMIT 1
-            """).fetchone()
-            if row is None:
-                return None
-            db.execute("INSERT INTO handover_deliveries VALUES (?, ?, 'sending')",
-                       (row["project_id"], row["generation"]))
-            return self._handover(row)
+                JOIN projects p USING(project_id)
+                WHERE h.activated_at IS NULL AND d.state IS NULL
+                AND (p.paused=0 OR NOT EXISTS (
+                    SELECT 1 FROM backup_chat_pools b WHERE b.project_id=h.project_id
+                    AND b.full_generation=p.generation
+                ))
+                ORDER BY h.project_id
+            """).fetchall()
+        for row in rows:
+            handover = self._handover(row)
+            if (backup_ready and self.backup_chat_name(handover.project_id, handover.conversation_url)
+                    and not backup_ready(handover.conversation_url)):
+                continue
+            with self.transaction() as db:
+                db.execute("INSERT INTO handover_deliveries VALUES (?, ?, 'sending')",
+                           (row["project_id"], row["generation"]))
+                db.execute("""
+                    INSERT INTO handover_delivery_times VALUES (?, ?, ?)
+                    ON CONFLICT(project_id,generation) DO UPDATE SET updated_at=excluded.updated_at
+                """, (row["project_id"], row["generation"], datetime.now(UTC).isoformat()))
+            return handover
+        return None
 
     def finish_handover_send(self, handover: Handover, outcome: Delivery) -> None:
         with self.transaction() as db:
@@ -492,6 +721,22 @@ class ReviewRouter:
                 WHERE r.state IN ('sending','submitted','uncertain') AND r.generation=p.generation
                 ORDER BY r.sequence
             """)]
+
+    def reserve_receipt_binding_repair(self, review: Review) -> bool:
+        """Reserve one edit request while this exact review is still active."""
+        with self.transaction() as db:
+            row = db.execute("""
+                SELECT r.* FROM reviews r JOIN projects p USING(project_id)
+                WHERE r.request_id=? AND r.state IN ('submitted','uncertain')
+                  AND p.paused=0 AND r.generation=p.generation AND r.conversation_url=p.conversation_url
+                  AND NOT EXISTS (SELECT 1 FROM handovers h WHERE h.project_id=r.project_id AND h.activated_at IS NULL)
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.request_id=r.request_id
+                                  AND e.state='receipt_binding_repair_requested')
+            """, (review.request_id,)).fetchone()
+            if row is None or self._review(row) != review:
+                return False
+            self._event(db, review.request_id, "receipt_binding_repair_requested")
+            return True
 
     def review_state(self, request_id: str) -> str:
         with closing(sqlite3.connect(self.database)) as db:

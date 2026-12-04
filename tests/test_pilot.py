@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 
 from autodev.desktop import WindowsDesktop
 from autodev.dashboard import snapshot
+from autodev.github import _review_digest
 from autodev.pilot import Pilot
-from autodev.routing import Delivery
+from autodev.routing import Delivery, desktop_lock
 from autodev.sandbox import sandbox_conversation
 
 
@@ -30,6 +31,191 @@ class PilotTests(unittest.TestCase):
     def pilot(self, state="state"):
         self.config.write_text(json.dumps({"state": state, "projects": [self.project]}), encoding="utf-8")
         return Pilot(self.config)
+
+    def test_truncated_receipt_is_repaired_once_without_weakening_verification(self):
+        pilot = self.pilot()
+        pilot.register()
+        review = pilot.router.enqueue("example", "JOB-1", self.project["repository"], "", failure="test failure")
+        pilot.desktop = Mock(submit=Mock(return_value=Delivery.SUBMITTED),
+                             send_text=Mock(return_value=Delivery.SUBMITTED))
+        pilot.router.pump_one(pilot.desktop)
+        digest = _review_digest(review)
+
+        def comment(binding):
+            payload = {"request_id": review.request_id, "binding": binding, "verdict": "reject",
+                       "correction": "Read the required file."}
+            return {"id": 41, "issue_url": "https://api.github.com/repos/sandbox/reviews/issues/1",
+                    "user": {"id": 2}, "performed_via_github_app": {"id": 3},
+                    "body": f"```autodev-receipt\n{json.dumps(payload)}\n```"}
+
+        pilot.github = Mock(get=Mock(return_value=[comment("a" * 64)]))
+        self.assertIn("does not match", pilot.poll()["errors"]["example"])
+        pilot.desktop.send_text.assert_not_called()
+        pilot.github.get.return_value = [comment(digest[:-1])]
+        pilot.router.control("pause", ["example"])
+        self.assertNotIn("receipt_binding_repairs", pilot.poll())
+        pilot.desktop.send_text.assert_not_called()
+        pilot.router.control("resume", ["example"])
+        self.assertEqual(pilot.poll()["receipt_binding_repairs"][0]["receipt"], 41)
+        destination, prompt = pilot.desktop.send_text.call_args.args
+        self.assertEqual(destination, review.conversation_url)
+        self.assertIn(digest, prompt)
+        self.assertIn("#issuecomment-41", prompt)
+        self.assertEqual(pilot.router.review_state(review.request_id), "submitted")
+
+        restarted = self.pilot()
+        restarted.register()
+        restarted.github = pilot.github
+        restarted.desktop = pilot.desktop
+        self.assertNotIn("receipt_binding_repairs", restarted.poll())
+        restarted.desktop.send_text.assert_called_once()
+        restarted.github.get.return_value = [comment(digest)]
+        self.assertEqual(restarted.poll()["receipts"][0]["verdict"], "reject")
+        self.assertEqual(restarted.router.review_state(review.request_id), "reviewed")
+
+    def test_overdue_review_automatically_routes_to_verified_backup(self):
+        target = sandbox_conversation(4, "example")
+        self.project["backup_conversation_url"] = target
+        pilot = self.pilot()
+        pilot.register()
+        pilot.github = Mock(get=Mock(return_value=[]))
+        pilot.desktop = Mock(submit=Mock(return_value=Delivery.SUBMITTED),
+                             send_text=Mock(return_value=Delivery.SUBMITTED))
+        review = pilot.router.enqueue("example", "JOB-1", self.project["repository"], "a" * 40)
+        pilot.router.pump_one(pilot.desktop)
+        self.assertEqual(pilot.poll()["handovers"], [])
+        with patch("autodev.routing.time.time", return_value=4_000_000_000):
+            self.assertEqual(pilot.poll()["handovers"], [
+                {"project": "example", "generation": 2, "state": "backup_prepared"}
+            ])
+        self.assertEqual(pilot.poll()["handovers"], [])
+        with desktop_lock(pilot.router.lock_path):
+            handover = pilot.router.claim_handover()
+            outcome = pilot.handovers.submit(handover, pilot.reader("example"), pilot.desktop)
+            pilot.router.finish_handover_send(handover, outcome)
+        self.assertIsNone(pilot.router.pump_one(pilot.desktop))
+        destination, prompt = pilot.desktop.send_text.call_args.args
+        self.assertEqual(destination, target)
+        self.assertIn(handover.challenge, prompt)
+
+        def comment(number, tag, payload):
+            return {"id": number, "issue_url": "https://api.github.com/repos/sandbox/reviews/issues/1",
+                    "user": {"id": 2}, "performed_via_github_app": {"id": 3},
+                    "body": f"```{tag}\n{json.dumps(payload)}\n```"}
+        pilot.github.get.return_value = [comment(51, "autodev-handover-ack", {
+            "challenge": handover.challenge, "snapshot": handover.snapshot_digest, "status": "acknowledged",
+        })]
+        self.assertIn("acknowledgment 51 has an invalid format", pilot.poll()["errors"]["example"])
+        self.assertIsNone(pilot.router.pump_one(pilot.desktop))
+        pilot.github.get.return_value = [comment(51, "autodev-handover", {
+            "challenge": handover.challenge, "snapshot": handover.snapshot_digest,
+        })]
+        self.assertEqual(pilot.poll()["handovers"], [{"project": "example", "generation": 2}])
+        replacement = pilot.router.pump_one(pilot.desktop)
+        self.assertEqual(replacement.conversation_url, target)
+        self.assertNotEqual(replacement.request_id, review.request_id)
+        pilot.github.get.return_value = [
+            comment(52, "autodev-receipt", {"request_id": review.request_id, "verdict": "pass"}),
+            comment(53, "autodev-receipt", {"request_id": replacement.request_id, "verdict": "pass"}),
+        ]
+        self.assertEqual([result["receipt"] for result in pilot.poll()["receipts"]], ["53"])
+        self.assertIsNone(pilot.router.pump_one(pilot.desktop))
+        self.assertEqual(pilot.desktop.submit.call_count, 2)
+        self.assertEqual(pilot.poll()["receipts"], [])
+
+    def test_full_chat_recovery_creates_one_same_project_chat_for_overdue_review(self):
+        self.project["chatgpt_project_url"] = "https://chatgpt.com/g/g-p-example/project"
+        pilot = self.pilot()
+        pilot.register()
+        pilot.github = Mock(get=Mock(return_value=[]))
+        pilot.desktop = Mock(submit=Mock(return_value=Delivery.SUBMITTED),
+                             conversation_full=Mock(return_value=False),
+                             create_project_chat=Mock(return_value=sandbox_conversation(5, "example")))
+        review = pilot.router.enqueue("example", "JOB-1", self.project["repository"], "a" * 40)
+        pilot.router.pump_one(pilot.desktop)
+        pilot.poll()
+        pilot.desktop.conversation_full.assert_not_called()
+        with patch("autodev.routing.time.time", return_value=4_000_000_000):
+            self.assertFalse(pilot.poll()["handovers"])
+        pilot.desktop.create_project_chat.assert_not_called()
+        pilot.desktop.conversation_full.return_value = True
+        self.assertEqual(pilot.poll()["handovers"][0]["state"], "backup_prepared")
+        pilot.desktop.create_project_chat.assert_called_once_with(
+            self.project["chatgpt_project_url"], review.conversation_url)
+        self.assertEqual(pilot.router.created_chat("example", 1), sandbox_conversation(5, "example"))
+        self.assertFalse(pilot.poll()["handovers"])
+        pilot.desktop.create_project_chat.assert_called_once()
+
+    def test_backup_chats_advance_in_order_and_resume_after_exhaustion(self):
+        self.project["chatgpt_project_url"] = "https://chatgpt.com/g/g-p-example/project"
+        pilot = self.pilot()
+        pilot.register()
+        chats = [{"name": f"backup-{i}", "url": sandbox_conversation(i + 1, "example")}
+                 for i in range(1, 7)]
+        pilot.router.set_backup_chats("example", chats[:5])
+        pilot.github = Mock(get=Mock(return_value=[]))
+        pilot.desktop = Mock(submit=Mock(return_value=Delivery.BLOCKED_BEFORE_SEND),
+                             conversation_full=Mock(return_value=False),
+                             send_text=Mock(return_value=Delivery.SUBMITTED))
+        initial = pilot.router.enqueue("example", "JOB-1", self.project["repository"], "a" * 40)
+        pilot.router.pump_one(pilot.desktop)
+        self.assertEqual(pilot.router.review_state(initial.request_id), "blocked")
+        self.assertFalse(pilot.poll()["handovers"])
+        pilot.desktop.conversation_full.return_value = True
+
+        def complete_handover(chat):
+            self.assertEqual(pilot.poll()["handovers"][0]["state"], "backup_prepared")
+            notice = snapshot(self.config)["projects"][0]["supervisor"]["handover"]
+            self.assertEqual((notice["delivery"], notice["open_chat"]), ("ready", chat["name"]))
+            with desktop_lock(pilot.router.lock_path):
+                self.assertIsNone(pilot.router.claim_handover(backup_ready=lambda _: False))
+                handover = pilot.router.claim_handover(backup_ready=lambda url: url == chat["url"])
+                self.assertEqual(handover.conversation_url, chat["url"])
+                outcome = pilot.handovers.submit(handover, pilot.reader("example"), pilot.desktop, require_open=True)
+                self.assertEqual(pilot.desktop.send_text.call_args.kwargs, {"require_active": True})
+                pilot.router.finish_handover_send(handover, outcome)
+            pilot.router.activate_handover(handover, handover.receipt_source)
+
+        for chat in chats[:5]:
+            complete_handover(chat)
+        self.assertFalse(pilot.poll()["handovers"])
+        pool = snapshot(self.config)["projects"][0]["supervisor"]["backup_chats"]
+        self.assertEqual(pool, {"full": True, "available": [], "used_count": 5})
+        self.assertIsNone(pilot.router.pump_one(pilot.desktop))
+        pilot.desktop.create_project_chat.assert_not_called()
+
+        old_desktop = pilot.desktop
+        pilot = Pilot(self.config)
+        pilot.github = Mock(get=Mock(return_value=[]))
+        pilot.desktop = old_desktop
+        pilot.register()
+        self.assertFalse(pilot.poll()["handovers"])
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            pilot.router.set_backup_chats("example", chats[:1])
+        pilot.router.set_backup_chats("example", chats[5:])
+        complete_handover(chats[5])
+        replacement = pilot.router.pump_one(pilot.desktop)
+        self.assertEqual(replacement.conversation_url, chats[5]["url"])
+        self.assertEqual(replacement.request_id, initial.request_id)
+
+    def test_backup_chat_selection_rejects_wrong_projects_and_duplicates(self):
+        pilot = self.pilot()
+        pilot.register()
+        first = {"name": "backup-1", "url": sandbox_conversation(2, "example")}
+        wrong = {"name": "backup-2", "url": sandbox_conversation(3, "wrong")}
+        with self.assertRaisesRegex(ValueError, "same ChatGPT Project"):
+            pilot.router.set_backup_chats("example", [first, wrong])
+        with self.assertRaisesRegex(ValueError, "selected once"):
+            pilot.router.set_backup_chats("example", [first, first])
+        self.assertIsNone(snapshot(self.config)["projects"][0]["supervisor"]["backup_chats"])
+
+    def test_created_chat_must_remain_inside_verified_project(self):
+        result = subprocess.CompletedProcess([], 0, stdout=sandbox_conversation(5, "other").encode())
+        with (patch("autodev.desktop.WINDOWS", True),
+              patch.object(WindowsDesktop, "_run_helper", return_value=result)):
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                WindowsDesktop(lambda _: "").create_project_chat(
+                    "https://chatgpt.com/g/g-p-example/project", sandbox_conversation(1, "example"))
 
     def test_watch_drains_ready_reviews_while_github_receipt_poll_is_pending(self):
         pilot = self.pilot()

@@ -41,8 +41,12 @@ dialog { color:inherit; background:#1a2430; border:1px solid #52627b; border-rad
 dialog::backdrop { background:rgb(9 13 20 / .74); }
 .setup-form { display:grid; gap:12px; padding:10px; }
 .setup-form label { display:grid; gap:4px; font-size:.9rem; }
+.setup-form label[hidden] { display:none; }
 .setup-form label.check-row { display:flex; align-items:center; gap:8px; }
 .setup-form .check-row input { width:auto; }
+#backup-chat-slots { display:grid; gap:10px; }
+#backup-chat-slots fieldset { min-width:0; margin:0; padding:10px; display:grid; gap:8px; border:1px solid #52627b; border-radius:6px; }
+#backup-chat-slots button { justify-self:start; }
 .setup-form input,.setup-form textarea,.setup-form select { box-sizing:border-box; width:100%; background:#101820; color:#edf2f5; border:1px solid #52627b; border-radius:5px; padding:8px; font:inherit; }
 .model-ranking { display:grid; gap:8px; margin:0; padding-left:24px; }
 .model-ranking li > div { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }

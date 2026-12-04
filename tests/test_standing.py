@@ -6,7 +6,6 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from autodev.github import _review_digest
 from autodev.pilot import Pilot
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
@@ -137,7 +136,7 @@ class StandingPlanTests(unittest.TestCase):
         pilot.github.get.side_effect = lambda _: list(comments)
 
         def simulate_delivery(review):
-            payload = {"request_id": review.request_id, "binding": _review_digest(review), "verdict": "pass"}
+            payload = {"request_id": review.request_id, "verdict": "pass"}
             if review.task_id == "TASK-1":
                 self.assertEqual(review.evidence_commit, "")
                 self.assertEqual(json.loads(review.failure)["outcome"], "FAILED")

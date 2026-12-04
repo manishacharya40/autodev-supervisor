@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -211,6 +212,49 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.enqueue(), previous)
         with self.assertRaisesRegex(ValueError, "already bound"):
             self.router.register("other", "Different", "sandbox/other", previous.conversation_url, "trusted-reader")
+
+    def test_handover_reissues_only_an_overdue_review_and_preserves_its_history(self):
+        approved = self.enqueue()
+        self.router.pump_one(self.desktop)
+        self.router.record_receipt(self.receipt(approved, receipt_id="accepted-first"))
+        pending = self.enqueue(task="TASK-2")
+        self.router.pump_one(self.desktop)
+        target = sandbox_conversation(4, "one")
+        with self.assertRaisesRegex(ValueError, "receipt deadline"):
+            self.router.prepare_handover("one", target, "b" * 64)
+        with patch("autodev.routing.time.time", return_value=4_000_000_000):
+            self.assertTrue(self.router.flag_expired_receipt(pending.request_id, 180))
+        handover = self.router.prepare_handover("one", target, "b" * 64)
+        router = ReviewRouter(self.path)
+        self.assertIsNone(router.pump_one(self.desktop))
+        router.activate_handover(handover, "trusted-reader")
+        replacement = ReviewRouter(self.path).pump_one(self.desktop)
+        self.assertNotEqual(replacement.request_id, pending.request_id)
+        self.assertEqual(replacement, replace(pending, request_id=replacement.request_id,
+                                              generation=2, conversation_url=target))
+        self.assertIsNone(router.pump_one(self.desktop))
+        with self.assertRaisesRegex(ValueError, "active review binding"):
+            router.record_receipt(self.receipt(pending, receipt_id="late-outgoing"))
+        self.assertTrue(router.record_receipt(self.receipt(replacement, receipt_id="accepted-new")))
+        self.assertEqual(router.review_state(approved.request_id), "reviewed")
+        with sqlite3.connect(self.path) as db:
+            retired = db.execute("SELECT request_id, replacement_request_id, events_json FROM retired_review_requests")
+            old_id, new_id, events = retired.fetchone()
+            self.assertEqual((old_id, new_id), (pending.request_id, replacement.request_id))
+            self.assertEqual([e["state"] for e in json.loads(events)],
+                             ["queued", "sending", "submitted", "uncertain", "receipt_deadline_exceeded"])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_handover_keeps_receipt_that_arrives_before_activation(self):
+        pending = self.enqueue()
+        self.router.pump_one(self.desktop)
+        with patch("autodev.routing.time.time", return_value=4_000_000_000):
+            self.assertTrue(self.router.flag_expired_receipt(pending.request_id, 180))
+        handover = self.router.prepare_handover("one", sandbox_conversation(4, "one"), "b" * 64)
+        self.assertTrue(self.router.record_receipt(self.receipt(pending)))
+        self.router.activate_handover(handover, "trusted-reader")
+        self.assertIsNone(self.router.pump_one(self.desktop))
+        self.assertEqual(self.router.review_state(pending.request_id), "reviewed")
 
 
 if __name__ == "__main__":

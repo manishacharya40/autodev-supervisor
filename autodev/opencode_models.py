@@ -65,31 +65,19 @@ class OpenCodeModels:
         tried = set(tried)
         if self.settings.get("ollama_fallback") is not True:
             return self._select_hosted(tried)
-        hosted = None
-        hosted_error = None
         try:
-            hosted = self._select_hosted(tried)
+            return self._select_hosted(tried)
         except (upstream.ProviderUnavailable, upstream.ModelDiscoveryError) as exc:
             hosted_error = exc
-        preferred = self.settings.get("model_preferred", [])
-        priorities = {name: index for index, name in enumerate(preferred)}
-        hosted_priority = priorities.get(hosted[0].qualified_id, len(preferred)) if hosted else len(preferred)
-        if hosted and not any(name.startswith(ollama.PROVIDER + "/") and rank < hosted_priority
-                              for name, rank in priorities.items()):
-            return hosted
         try:
             local, _ = upstream.select_model(ollama.local_models(), self._local_settings(),
                                             self.local_health.load(), tried=tried)
         except upstream.ProviderUnavailable as local_error:
-            if hosted:
-                return hosted
             retry_at = [failure.retry_at if isinstance(failure, upstream.ProviderUnavailable)
                         and failure.retry_at is not None else time.time() + 60
                         for failure in (hosted_error, local_error)]
             raise upstream.ProviderUnavailable("all_hosted_and_local_models_unavailable",
                                                retry_at=min(retry_at)) from local_error
-        if hosted and priorities.get(local.qualified_id, len(preferred)) >= hosted_priority:
-            return hosted
         return local, "local_ollama"
 
     def _local_settings(self) -> dict:

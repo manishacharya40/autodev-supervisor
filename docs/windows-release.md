@@ -3,11 +3,22 @@
 ## Installer and runtime
 
 The x64 Windows installer installs per user and includes an embeddable Python
-3.13 runtime. It adds desktop and Start menu shortcuts and starts a local
-control center bound to loopback. Git, the GitHub CLI, OpenCode, and the native
-ChatGPT desktop app are separate prerequisites. Use the control center's
-setup check to verify the local tools, GitHub sign-in, and registered ChatGPT
-conversation. The installation requires no new model subscription.
+3.13 runtime. It adds desktop and Start menu shortcuts for the local control
+center. Git, the GitHub CLI, OpenCode, and ChatGPT Classic are separate
+prerequisites. The installation requires no new model subscription.
+
+1. Download the approved installer from the project's GitHub Releases page,
+   check its SHA-256 with `Get-FileHash`, and run the installer.
+2. Open **AutoDev Supervisor** and select **Link ChatGPT chat**. Paste the
+   link to the ChatGPT Classic conversation used for the installation check.
+3. Review the automatic results under **Installation checks**. AutoDev runs
+   an isolated OpenCode task and verifies the matching ChatGPT review receipt
+   when the build includes a dedicated GitHub sandbox. It checks Telegram
+   and Ollama when configured. GitHub and ChatGPT retain their own sign-in
+   and approval prompts.
+
+The eight-hour endurance run is a release acceptance test. Moving to a new
+laptop uses the automatic installation checks.
 
 The default installation is under `%LOCALAPPDATA%\AutoDevSupervisor`.
 Application versions live in `versions` and state lives separately in
@@ -32,13 +43,26 @@ The installer can be reproduced with NSIS and the pinned upstream Python
 runtime. The build verifies its SHA-256 against the expected digest.
 
 ```powershell
-python installer\build.py --release 0.1.0-rc1 --output AutoDev-Setup.exe
+python installer\build.py --release 0.1.0-rc15 --output AutoDev-Setup-0.1.0-rc15.exe --first-run-sandbox path\to\sandbox.json
 ```
+
+Use a clean source checkout. The [installation verification
+section](reliability-acceptance.md#installation-and-first-run-verification)
+describes the sandbox file and pinned fixture.
 
 The candidate executable is unsigned. Native installation, update, rollback,
 and removal have separate Windows acceptance criteria below.
 The [reliability audit and AT-01–AT-30 register](reliability-acceptance.md)
 is the final acceptance checklist for autonomous recovery.
+
+### Publish an approved release
+
+Verify the final endurance report, then record the Windows clean-install,
+upgrade, rollback, and first-run review results. Tag the exact installer
+source commit and publish the verified .exe, its SHA-256, the supported
+Windows architecture, and the installation and rollback instructions in
+the AutoDev repository. Keep test data, credentials, private conversation
+links, and project databases out of published release assets.
 
 ## Project setup and standing policy
 
@@ -126,6 +150,21 @@ They stop at a known blocker, when ownership is unclear, or when the operator
 has stopped the service.
 
 ## Handover and backups
+
+Save backup chats with **Backup chats**. When the dashboard or Telegram asks
+for a handover, open the named chat in ChatGPT Classic. AutoDev sends the
+handover and waits for the verified acknowledgment. GitHub may ask for
+approval before posting a receipt.
+
+When phone alerts are enabled, AutoDev also alerts you about intervention
+needed for blocked reviews, missing checkouts, publication failures,
+exhausted corrections, and persistent resource or service problems. The
+dashboard shows the blocker and the available action. Alerts require a
+running AutoDev instance and a reachable notification service.
+If Telegram is unreachable, AutoDev keeps processing work and records the
+delivery problem under **Phone alerts**. It retries when the connection
+failed before delivery and retains uncertain sends for inspection to avoid
+duplicate alerts.
 
 Use **Change supervisor** with an existing conversation inside the same
 ChatGPT project. AutoDev sends a hash-bound project record containing

@@ -14,13 +14,14 @@ import time
 from urllib.request import ProxyHandler, build_opener
 import webbrowser
 
-from .dashboard import handler_for
-from .model_failover import atomic_write_json, utc_now
+from . import first_run, phone_alerts
+from .dashboard import handler_for, snapshot
+from .model_failover import atomic_write_json, read_json, utc_now
 from .pilot import Pilot
 from .routing import ReviewRouter, desktop_lock
 
 
-def run(data: Path, *, open_browser: bool = True) -> int:
+def run(data: Path, *, open_browser: bool = True, phone_settings_data: Path | None = None) -> int:
     data.mkdir(parents=True, exist_ok=True)
     config = data / "projects.json"
     with desktop_lock(data / "application.lock"):
@@ -37,10 +38,12 @@ def run(data: Path, *, open_browser: bool = True) -> int:
             atomic_write_json(config, {"state": "runtime", "projects": []})
         status = data / "service.json"
         stop = Event()
+        verify_installation = identity.get("verify_installation") is True
 
         def supervise():
             worker = None
             worker_stop = None
+            setup_worker = None
             loaded = None
             restarts = 0
             next_retry = None
@@ -48,6 +51,18 @@ def run(data: Path, *, open_browser: bool = True) -> int:
                 while not stop.is_set():
                     try:
                         raw = config.read_bytes()
+                        projects = json.loads(raw)["projects"]
+                        if (verify_installation and setup_worker is None
+                                and (projects or (data / first_run.BINDING).exists())):
+                            verification = first_run.Verification(data, read_json(release / first_run.FIXTURE), stop)
+                            setup_worker = Thread(target=verification.run, args=(config,), name="autodev-first-run")
+                            atomic_write_json(status, {"state": "verifying_installation"})
+                            loaded = None
+                            setup_worker.start()
+                        if setup_worker is not None and setup_worker.is_alive():
+                            atomic_write_json(data / "controller-heartbeat.json", {"observed_at": utc_now()})
+                            stop.wait(2)
+                            continue
                         if raw != loaded and _reload_is_safe(config, loaded):
                             if worker is not None:
                                 worker_stop.set()
@@ -56,10 +71,11 @@ def run(data: Path, *, open_browser: bool = True) -> int:
                             loaded = raw
                             restarts = 0
                             next_retry = None
-                            projects = json.loads(raw)["projects"]
                             if not projects:
                                 atomic_write_json(status, {"state": "setup_required"})
                             else:
+                                if stop.is_set():
+                                    break
                                 worker_stop = Event()
                                 worker = Thread(target=_supervise_projects, args=(config, worker_stop, status),
                                                 name="autodev-supervisor")
@@ -85,13 +101,23 @@ def run(data: Path, *, open_browser: bool = True) -> int:
                         atomic_write_json(status, {"state": "blocked", "reason": str(exc)})
                     stop.wait(2)
             finally:
+                if setup_worker is not None:
+                    setup_worker.join()
                 if worker is not None:
                     worker_stop.set()
                     worker.join()
 
         supervisor = Thread(target=supervise, name="autodev-service")
-        with ThreadingHTTPServer(("127.0.0.1", 0), handler_for(config)) as server:
+        alerts = Thread(target=phone_alerts.watch,
+                        args=(data, lambda: snapshot(config, include_canvas=False,
+                                                     phone_settings_data=phone_settings_data), stop),
+                        kwargs={"settings_data": phone_settings_data},
+                        name="autodev-phone-alerts")
+        with ThreadingHTTPServer(("127.0.0.1", 0),
+                                 handler_for(config, phone_settings_data=phone_settings_data,
+                                             verify_installation=verify_installation)) as server:
             supervisor.start()
+            alerts.start()
             url = f"http://127.0.0.1:{server.server_port}"
             print(f"AutoDev is running at {url}", flush=True)
             if open_browser:
@@ -103,6 +129,7 @@ def run(data: Path, *, open_browser: bool = True) -> int:
             finally:
                 stop.set()
                 supervisor.join()
+                alerts.join()
 
 
 def _reload_is_safe(config: Path, previous: bytes | None) -> bool:

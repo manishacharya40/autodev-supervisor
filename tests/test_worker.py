@@ -21,7 +21,10 @@ from autodev.process_identity import process_identity, stop_expired_worker
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
 from autodev.standing import StandingPlan
-from autodev.worker import IncompleteTaskEvidence, WorkerRunner, WorkerTask, _report_diagnostic
+from autodev.worker import (
+    IncompleteTaskEvidence, WorkerRunner, WorkerScopeViolation, WorkerTask, _report_diagnostic,
+    _restricted_read_files, _restricted_read_observations,
+)
 
 
 WORKER = """import json, os, sys, time
@@ -31,6 +34,19 @@ model = sys.argv[sys.argv.index("--model") + 1]
 assert config["model"] == config["small_model"] == model
 assert config["permission"]["*"] == "deny"
 started = time.time()
+if "check-read-scope" in sys.argv[-1]:
+    assert config["permission"] == {"*": "deny", "external_directory": "deny"}
+    agent = sys.argv[sys.argv.index("--agent") + 1]
+    assert config["agent"][agent] == {"mode": "primary", "permission": {
+        "read": {"*": "deny", "run": "allow", str(Path("run").resolve()): "allow",
+                 Path("run").resolve().as_posix(): "allow"},
+    }}
+    assert "OPENCODE_PERMISSION" not in os.environ
+    assert os.environ["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+    part = {"tool": "grep" if "unexpected-tool" in sys.argv[-1] else "read",
+            "state": {"status": "completed", "input": {"filePath": "run"}, "output": "local contents"}}
+    print(json.dumps({"type": "tool_use", "part": part}))
+    sys.exit(0)
 if "check-local-provider" in sys.argv[-1]:
     assert config["enabled_providers"] == ["ollama-local"]
     assert config["provider"]["ollama-local"]["options"]["baseURL"] == "http://127.0.0.1:11434/v1"
@@ -143,6 +159,29 @@ print(json.dumps({"start": started, "end": time.time(), "model": model}))
 """
 
 
+class RestrictedReadTests(unittest.TestCase):
+    def test_restricted_read_evidence_rejects_successful_out_of_scope_tools(self):
+        with TemporaryDirectory() as folder:
+            checkout = Path(folder).resolve()
+            (checkout / "fixture.txt").write_text("DRAFT\n", encoding="utf-8")
+            files = _restricted_read_files(checkout, ["fixture.txt"])
+
+            def event(tool, status, path):
+                return json.dumps({"type": "tool_use", "part": {"tool": tool, "state": {
+                    "status": status, "input": {"filePath": path}, "output": "private output",
+                }}}).encode() + b"\n"
+
+            payload = event("grep", "error", "private.txt") + event("read", "completed", "fixture.txt")
+            self.assertEqual(_restricted_read_observations(payload, checkout, files),
+                             {"completed_reads": {"fixture.txt": 1}, "failed_reads": 0, "failed_tool_calls": 1})
+            for tool, path in (("grep", "fixture.txt"), ("read", "private.txt")):
+                with self.subTest(tool=tool), self.assertRaises(WorkerScopeViolation):
+                    _restricted_read_observations(event(tool, "completed", path), checkout, files)
+            for path in ("*.txt", "../fixture.txt", ".git/config", "sub/../fixture.txt"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    _restricted_read_files(checkout, [path])
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -196,6 +235,22 @@ class WorkerTests(unittest.TestCase):
         pool.settings["opencode_readonly"] = True
         result = self.runner.execute(task, pool)
         self.assertEqual((result.status, result.model), ("succeeded", "ollama-local/qwen:4b"))
+
+    def test_restricted_worker_launch_records_scope_and_refuses_an_unexpected_completed_tool(self):
+        for key, objective in (("scope-allowed", "check-read-scope"),
+                               ("scope-rejected", "check-read-scope unexpected-tool")):
+            task, pool = self.setup_task(key, objective)
+            pool.settings.update(opencode_readonly=True, opencode_read_paths=["run"],
+                                 opencode_environment={**os.environ, "OPENCODE_PERMISSION": '{"read":"deny"}'})
+            result = self.runner.execute(task, pool)
+            checkpoint = json.loads((self.root / "state" / key / "TASK-1" / "checkpoint.json").read_text())
+            if key == "scope-allowed":
+                self.assertEqual(result.status, "succeeded")
+                self.assertEqual(checkpoint["read_observations"],
+                                 {"completed_reads": {"run": 1}, "failed_reads": 0, "failed_tool_calls": 0})
+            else:
+                self.assertEqual((result.status, result.reason), ("failed", "worker_read_scope_unverified"))
+                self.assertNotIn("read_observations", checkpoint)
 
     def test_provider_wait_is_checkpointed_and_does_not_launch(self):
         task, models = self.setup_task("waiting")

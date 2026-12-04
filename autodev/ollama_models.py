@@ -18,9 +18,13 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def _request(path, model=None):
-    payload = json.dumps({"model": model}).encode() if model is not None else None
+    return _json_request(path, {"model": model} if model is not None else None, timeout=2)
+
+
+def _json_request(path, body, *, timeout):
+    payload = json.dumps(body).encode() if body is not None else None
     request = Request(ORIGIN + path, data=payload, headers={"Content-Type": "application/json"})
-    with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=2) as response:
+    with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
         data = json.loads(response.read(1024 * 1024 + 1))
     if not isinstance(data, dict):
         raise ValueError("Invalid response from the local Ollama service")
@@ -74,6 +78,20 @@ def local_models() -> list[ModelInfo]:
             "limit": {"context": context}, "capabilities": {"toolcall": True},
         }, "local"))
     return models
+
+
+def test_generation(preferred: list[str]) -> str:
+    models = {model.qualified_id: model for model in local_models()}
+    if not models:
+        raise ValueError("No installed Ollama model meets the configured fallback requirements.")
+    model = next((models[name] for name in preferred if name in models), next(iter(models.values())))
+    response = _json_request("/api/generate", {
+        "model": model.name, "prompt": "Reply with OK.", "stream": False,
+        "options": {"num_predict": 32},
+    }, timeout=45)
+    if response.get("done") is not True or not isinstance(response.get("response"), str) or not response["response"].strip():
+        raise ValueError("Ollama did not return a completed response.")
+    return model.qualified_id
 
 
 def provider_config(model: str) -> dict:

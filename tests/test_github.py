@@ -1,3 +1,4 @@
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -76,6 +77,9 @@ class GitHubEvidenceTests(unittest.TestCase):
         prompt = self.reader.review_prompt(result, "exchange")
         self.assertIn(f"/tree/{sha}/exchange/tasks/BUILD-1", prompt)
         self.assertNotIn(result.conversation_url, prompt)
+        self.assertNotIn('"binding"', prompt)
+        self.assertIn("Use reject with a correction when the evidence shows a scope violation", prompt)
+        self.assertIn("Use withhold when safe corrective work cannot proceed", prompt)
         comment = {
             "id": 76,
             "issue_url": "https://api.github.com/repos/sandbox/receipts/issues/11",
@@ -131,16 +135,38 @@ class GitHubEvidenceTests(unittest.TestCase):
         self.assertIn("Do not direct the worker to look for local supervisor logs outside that checkout", prompt)
         self.assertNotIn("/tree/", prompt)
         self.router.pump_one(SimulatedDesktop())
-        payload = {"request_id": review.request_id, "binding": _review_digest(review), "verdict": "reject",
+        payload = {"request_id": review.request_id, "verdict": "reject",
                    "correction": "Read the previous result and provide the missing test report."}
         comment = {"id": 42, "issue_url": "https://api.github.com/repos/sandbox/receipts/issues/11",
                    "user": {"id": 991}, "performed_via_github_app": {"id": 992},
                    "body": f"Diagnosed.\n```autodev-receipt\n{json.dumps(payload)}\n```"}
-        gh = Mock(spec=GitHubReader, **{"get.return_value": [comment]})
+        unrelated = {**comment, "id": 43, "body": comment["body"].replace(
+            "Diagnosed.", f"Earlier review {review.request_id} was diagnosed."
+        ).replace(json.dumps(payload), json.dumps({**payload, "request_id": "ar2-other-request"}))}
+        gh = Mock(spec=GitHubReader, **{"get.return_value": [unrelated, comment]})
         receipt = self.reader.find(gh, review)
+        gh.get.return_value = [comment, {**comment, "id": 44}]
+        with self.assertRaisesRegex(ValueError, "Multiple authenticated comments"):
+            self.reader.find(gh, review)
         self.assertTrue(self.router.record_receipt(receipt))
         self.assertEqual(receipt.correction, payload["correction"])
         self.assertEqual(self.router.dispatch_snapshot("sample")[2]["BUILD-1"]["correction"], payload["correction"])
+
+    def test_saved_legacy_review_still_requires_its_exact_digest(self):
+        review = self.router.enqueue("sample", "BUILD-1", self.evidence.repository, "a" * 40)
+        legacy = replace(review, request_id="c" * 32)
+        prompt = self.reader.review_prompt(legacy, "exchange")
+        digest = _review_digest(legacy)
+        self.assertIn(digest, prompt)
+        comment = {"id": 76, "issue_url": "https://api.github.com/repos/sandbox/receipts/issues/11",
+                   "user": {"id": 991}, "performed_via_github_app": {"id": 992},
+                   "body": re.search(r"```autodev-receipt[\s\S]*", prompt)[0].replace('"withhold"', '"pass"')}
+        gh = Mock(spec=GitHubReader, **{"get.return_value": comment})
+        self.assertEqual(self.reader.read(gh, legacy, 76).review, legacy)
+        payload = {"request_id": legacy.request_id, "verdict": "pass"}
+        gh.get.return_value = {**comment, "body": f"```autodev-receipt\n{json.dumps(payload)}\n```"}
+        with self.assertRaisesRegex(ValueError, "exact review request"):
+            self.reader.read(gh, legacy, 76)
 
     def test_rejects_manifest_hash_mismatch(self):
         sha = self.publish_fixture(tamper=True)

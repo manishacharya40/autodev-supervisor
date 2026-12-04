@@ -5,6 +5,7 @@ import hashlib
 from dataclasses import asdict
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -13,14 +14,15 @@ from threading import Event, Lock, Semaphore, Thread
 import time
 from uuid import uuid4
 
+from .browser_review import BrowserReview
 from .desktop import WindowsDesktop
-from .github import Evidence, GitHubReader, IssueReceiptReader, _safe_path
+from .github import Evidence, GitHubReader, IssueReceiptReader, TruncatedReceiptBinding, _safe_path
 from .handover import HandoverService
-from .model_failover import atomic_write_json, redact_secrets, utc_now
+from .model_failover import atomic_write_json, read_json, redact_secrets, utc_now
 from .opencode_models import OpenCodeModels, model_preferences
 from .publication import publish_readonly
 from .resources import resource_blocker, resource_policy
-from .routing import Delivery, ProjectMode, ReviewRouter, desktop_lock
+from .routing import Delivery, ProjectMode, ReviewRouter, chatgpt_project_identity, conversation_identity, desktop_lock
 from .standing import StandingPlan
 from .worker import WorkerRunner, WorkerTask
 
@@ -41,6 +43,19 @@ class Pilot:
         self.projects = {project["id"]: project for project in projects}
         if len(self.projects) != len(projects):
             raise ValueError("Duplicate project ID")
+        routes = {conversation_identity(project["conversation_url"])[1] for project in projects}
+        for project in projects:
+            if "chatgpt_project_url" in project:
+                expected = chatgpt_project_identity(project["chatgpt_project_url"])
+                if conversation_identity(project["conversation_url"])[0] != expected:
+                    raise ValueError("The review conversation must belong to the selected ChatGPT Project")
+            if "backup_conversation_url" not in project:
+                continue
+            backup_project, backup_id = conversation_identity(project["backup_conversation_url"])
+            original_project, _ = conversation_identity(project["conversation_url"])
+            if backup_project is None or backup_project != original_project or backup_id in routes:
+                raise ValueError("Backup chat must be unique and in the same ChatGPT project")
+            routes.add(backup_id)
         self.checkouts = {identifier: (config.parent / value["checkout"]).resolve()
                           for identifier, value in self.projects.items()}
         if len(set(self.checkouts.values())) != len(self.projects):
@@ -50,10 +65,16 @@ class Pilot:
         self.router = ReviewRouter(self.root / "reviews.sqlite3")
         self.github = GitHubReader()
         self.handovers = HandoverService(self.root, self.router)
-        self.desktop = WindowsDesktop(
-            lambda review: self.reader(review.project_id).review_prompt(
+        def prompt_for(review):
+            return self.reader(review.project_id).review_prompt(
                 review, self.projects[review.project_id]["evidence_root"])
-        )
+
+        browser = doc.get("review_browser") or os.environ.get("AUTODEV_REVIEW_BROWSER")
+        self.browser_review = None
+        if browser:
+            profile = Path(os.environ.get("LOCALAPPDATA", self.root)) / "AutoDev-Browser-Test-Profile"
+            self.browser_review = BrowserReview(profile, browser, prompt_for)
+        self.desktop = self.browser_review or WindowsDesktop(prompt_for, backup_chat_name=self.router.backup_chat_name)
 
     def reader(self, project: str) -> IssueReceiptReader:
         return IssueReceiptReader(**self.projects[project]["receipts"])
@@ -81,12 +102,20 @@ class Pilot:
         processed = []
         errors = {}
         overdue = []
+        binding_repairs = []
         for review in self.router.awaiting_receipts():
             try:
-                receipt = self.reader(review.project_id).find(self.github, review)
+                reader = self.reader(review.project_id)
+                receipt = reader.find(self.github, review)
                 if receipt and self.router.record_receipt(receipt):
                     processed.append({"project": review.project_id, "task": review.task_id,
                                       "receipt": receipt.receipt_id, "verdict": receipt.verdict})
+            except TruncatedReceiptBinding as exc:
+                errors[review.project_id] = str(exc)
+                outcome = self._request_binding_repair(review, reader, exc.comment_id)
+                if outcome:
+                    binding_repairs.append({"project": review.project_id, "task": review.task_id,
+                                            "receipt": exc.comment_id, "delivery": outcome.value})
             except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                 errors[review.project_id] = str(exc)
             if self.router.flag_expired_receipt(review.request_id, self.receipt_timeout):
@@ -99,10 +128,83 @@ class Pilot:
                     handovers.append({"project": pending.project_id, "generation": pending.next_generation})
             except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                 errors[pending.project_id] = str(exc)
+        managed = self.router.backup_chat_candidates()
+        for active_chat in managed:
+            key = active_chat["project_id"]
+            if key not in self.projects:
+                continue
+            try:
+                pool = active_chat["pool"]
+                if not pool["full"]:
+                    with desktop_lock(self.router.lock_path):
+                        if not self.desktop.conversation_full(active_chat["conversation_url"]):
+                            continue
+                        if not self.router.mark_chat_full(key, active_chat["generation"]):
+                            continue
+                if pool["available"]:
+                    handover = self.handovers.prepare(
+                        self.projects[key], pool["available"][0]["url"], from_chat_pool=True)
+                    if handover:
+                        handovers.append({"project": key, "generation": handover.next_generation,
+                                          "state": "backup_prepared"})
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                errors[key] = str(exc)
+        managed_keys = {chat["project_id"] for chat in managed}
+        rollover_projects = [
+            p for p in self.projects.values()
+            if p["id"] not in managed_keys and (p.get("backup_conversation_url") or p.get("chatgpt_project_url"))
+        ]
+        active = {row["project_id"]: row for row in self.router.status()} if rollover_projects else {}
+        for project in rollover_projects:
+            key = project["id"]
+            if key not in active or not self.router.needs_backup_handover(key):
+                continue
+            try:
+                backup = project.get("backup_conversation_url")
+                if backup is None or self.router.has_conversation_binding(key, backup):
+                    backup = (self._create_rollover_chat(project, active[key])
+                              if not self.browser_review and project.get("chatgpt_project_url") else None)
+                if backup and (handover := self.handovers.prepare(project, backup, overdue_only=True)):
+                    handovers.append({"project": key, "generation": handover.next_generation,
+                                      "state": "backup_prepared"})
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                errors[key] = str(exc)
         result = {"receipts": processed, "errors": errors, "handovers": handovers}
         if overdue:
             result["receipt_deadlines"] = overdue
+        if binding_repairs:
+            result["receipt_binding_repairs"] = binding_repairs
         return result
+
+    def _create_rollover_chat(self, project, active):
+        key, generation = project["id"], active["generation"]
+        saved = self.router.created_chat(key, generation)
+        if saved:
+            return saved
+        with desktop_lock(self.router.lock_path):
+            if not self.desktop.conversation_full(active["conversation_url"]):
+                return None
+            if not self.router.reserve_chat_creation(key, generation):
+                raise RuntimeError("Chat creation was already attempted. Verify the new chat before retrying.")
+            name = project.get("chatgpt_project_name")
+            options = {"project_name": name} if name else {}
+            new_chat = self.desktop.create_project_chat(
+                project["chatgpt_project_url"], active["conversation_url"], **options)
+            self.router.remember_created_chat(key, generation, new_chat)
+            return new_chat
+
+    def _request_binding_repair(self, review, reader, comment_id):
+        with desktop_lock(self.router.lock_path):
+            if not self.router.reserve_receipt_binding_repair(review):
+                return None
+            # Reservation is durable. Ambiguous delivery does not get replayed.
+            try:
+                return self.desktop.send_text(review.conversation_url, reader.binding_repair_prompt(review, comment_id))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return Delivery.UNCERTAIN
+
+    def _open_backup_ready(self, conversation_url: str) -> bool:
+        return self.desktop.inspect(conversation_url) == Delivery.SUBMITTED
 
     def serve(self, interval: int = 10, *, max_workers: int = 2, stop: Event | None = None) -> None:
         if not 3 <= interval <= 300:
@@ -137,11 +239,15 @@ class Pilot:
             binding = json.dumps([plan.digest, policy], sort_keys=True)
             self.router.register_standing_plan(key, hashlib.sha256(binding.encode()).hexdigest())
             plans[key] = plan
-        if plans:
-            with desktop_lock(self.root / "worker-batch.lock"):
+        try:
+            if plans:
+                with desktop_lock(self.root / "worker-batch.lock"):
+                    self._watch(interval, max_workers, plans, stop)
+            else:
                 self._watch(interval, max_workers, plans, stop)
-        else:
-            self._watch(interval, max_workers, plans, stop)
+        finally:
+            if self.browser_review:
+                self.browser_review.close()
 
     def _watch(self, interval: int, max_workers: int, plans: dict, stop: Event | None) -> None:
         external_stop = stop is not None
@@ -157,13 +263,18 @@ class Pilot:
                 print(json.dumps(event), flush=True)
 
         def watch_receipts() -> None:
+            heartbeat = self.root / "receipt-heartbeat.json"
+            errors_since = read_json(heartbeat, {}).get("errors_since")
             while not stop.is_set():
                 try:
                     event = self.poll()
                 except (OSError, sqlite3.Error) as exc:
                     event = {"receipt_poll_error": str(exc)}
-                atomic_write_json(self.root / "receipt-heartbeat.json", {
-                    "observed_at": utc_now(), "errors": bool(event.get("errors") or event.get("receipt_poll_error")),
+                now = utc_now()
+                errors = bool(event.get("errors") or event.get("receipt_poll_error"))
+                errors_since = (errors_since or now) if errors else None
+                atomic_write_json(heartbeat, {
+                    "observed_at": now, "errors": errors, "errors_since": errors_since,
                     "last_receipt_count": len(event.get("receipts", [])),
                 })
                 if any(event.values()):
@@ -190,11 +301,15 @@ class Pilot:
                         raise sqlite3.OperationalError("Receipt worker exited unexpectedly")
                     atomic_write_json(self.root / "relay-heartbeat.json", {"observed_at": utc_now()})
                     with desktop_lock(self.router.lock_path):
-                        handover = self.router.claim_handover()
+                        ready_check = None if self.browser_review else self._open_backup_ready
+                        handover = self.router.claim_handover(backup_ready=ready_check)
                         if handover:
                             outcome = Delivery.UNCERTAIN
                             try:
-                                outcome = self.handovers.submit(handover, self.reader(handover.project_id), self.desktop)
+                                require_open = bool(ready_check and self.router.backup_chat_name(
+                                    handover.project_id, handover.conversation_url))
+                                outcome = self.handovers.submit(
+                                    handover, self.reader(handover.project_id), self.desktop, require_open=require_open)
                             finally:
                                 self.router.finish_handover_send(handover, outcome)
                             report({"handover": {"project": handover.project_id, "state": outcome.value}})

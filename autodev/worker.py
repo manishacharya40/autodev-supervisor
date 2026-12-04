@@ -106,6 +106,58 @@ def _report_diagnostic(payload: bytes) -> str:
     return summary
 
 
+def _restricted_read_files(checkout: Path, configured: list[str]) -> dict[str, Path]:
+    if type(configured) is not list or not configured or len(configured) > 32:
+        raise ValueError("Restricted reads require one to 32 exact repository paths")
+    root = checkout.resolve()
+    files = {}
+    for name in configured:
+        if (type(name) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", name)
+                or any(part.casefold() in {".", "..", ".git"} for part in name.split("/"))):
+            raise ValueError("Restricted reads require exact repository file paths")
+        path = (root / name).resolve()
+        if not path.is_relative_to(root) or path != root / name or not path.is_file():
+            raise ValueError("A restricted read file is missing or resolves outside its approved location")
+        files[name] = path
+    return files
+
+
+def _restricted_read_observations(payload: bytes, checkout: Path, files: dict[str, Path]) -> dict:
+    if len(payload) > MAX_ANSWER_LOG_BYTES:
+        raise WorkerScopeViolation("Restricted worker output exceeded the observation limit")
+    completed = dict.fromkeys(files, 0)
+    failed_calls = 0
+    failed_reads = 0
+    names = {path: name for name, path in files.items()}
+    for line in payload.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if type(event) is not dict or event.get("type") != "tool_use":
+            continue
+        part = event.get("part")
+        state = part.get("state") if isinstance(part, dict) else None
+        if not isinstance(state, dict) or state.get("status") not in {"completed", "error"}:
+            raise WorkerScopeViolation("Restricted worker reported an incomplete tool outcome")
+        if state["status"] == "error":
+            failed_calls += 1
+            failed_reads += part.get("tool") == "read"
+            continue
+        parameters = state.get("input")
+        file_path = parameters.get("filePath") if isinstance(parameters, dict) else None
+        if part.get("tool") != "read" or not isinstance(file_path, str):
+            raise WorkerScopeViolation("Restricted worker completed a tool call outside its read permissions")
+        try:
+            name = names.get((checkout / file_path).resolve())
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise WorkerScopeViolation("Restricted worker reported an invalid read path") from exc
+        if name is None:
+            raise WorkerScopeViolation("Restricted worker read a file outside its approved set")
+        completed[name] += 1
+    return {"completed_reads": completed, "failed_reads": failed_reads, "failed_tool_calls": failed_calls}
+
+
 @dataclass(frozen=True)
 class WorkerTask:
     project_id: str
@@ -175,6 +227,10 @@ class OperatorStopped(Exception):
 
 
 class WorkerTimedOut(Exception):
+    pass
+
+
+class WorkerScopeViolation(Exception):
     pass
 
 
@@ -447,6 +503,10 @@ class WorkerRunner:
             answer = folder / WORKER_ANSWER
             if state == "succeeded" and models.settings.get("capture_worker_answer") is True and answer.is_file():
                 record["worker_answer_sha256"] = hashlib.sha256(answer.read_bytes()).hexdigest()
+            if state == "succeeded" and models.settings.get("opencode_read_paths") is not None:
+                observation = upstream.read_json(folder / "read-observations.json", None)
+                if observation is not None:
+                    record["read_observations"] = observation
             if state == "running" and owned:
                 record["worker_process"] = owned
                 record["worker_deadline_at"] = worker_deadline_at
@@ -514,6 +574,9 @@ class WorkerRunner:
             try:
                 exit_code, failure = self._run(task, models, path, folder, model_id,
                                                bool(tried or old or task.carry_from), generation, mark_running)
+            except WorkerScopeViolation as exc:
+                finish_runtime()
+                return save("failed", model_id, "worker_read_scope_unverified", detail=str(exc))
             except OperatorStopped:
                 finish_runtime()
                 return save("interrupted", model_id, "operator_stop_needs_reconciliation")
@@ -592,7 +655,7 @@ class WorkerRunner:
                 return False
             result, failure = self._run(replace(task, objective=prompt), models, path, evidence, model,
                                         False, generation, on_start, report_only=True)
-        except (OSError, WorkerTimedOut, subprocess.SubprocessError):
+        except (OSError, WorkerTimedOut, WorkerScopeViolation, subprocess.SubprocessError):
             result, failure = None, None
         if self.stop_generation(task.project_id) != generation:
             raise OperatorStopped
@@ -624,15 +687,44 @@ class WorkerRunner:
             "permission": {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
                            "list": "allow", "edit": edit_permission, "external_directory": "deny"},
         }
+        read_paths = models.settings.get("opencode_read_paths")
+        files = None
+        if read_paths is not None:
+            if edit_permission != "deny":
+                raise WorkerScopeViolation("Restricted reads require a read-only worker")
+            try:
+                files = _restricted_read_files(path, read_paths)
+            except ValueError as exc:
+                raise WorkerScopeViolation(str(exc)) from exc
+            # OpenCode releases match either an exact checkout-relative path
+            # or the resolved absolute path. Include both representations.
+            allowed = {pattern: "allow" for name, file in files.items()
+                       for pattern in (name, str(Path(name)), str(file), file.as_posix())}
+            # OpenCode merges agent rules after global rules. Keep the exact
+            # read exception in that layer so reordering the global wildcard
+            # cannot cancel it.
+            local_settings["permission"] = {"*": "deny", "external_directory": "deny"}
+            local_settings["agent"] = {"autodev-restricted-read": {
+                "mode": "primary", "permission": {"read": {"*": "deny", **allowed}},
+            }}
         base_env = models.settings.get("opencode_environment", os.environ)
+        if files is not None:
+            overrides = {"OPENCODE_PERMISSION", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"}
+            base_env = {key: value for key, value in base_env.items() if key.upper() not in overrides}
+            base_env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         if provider == ollama.PROVIDER:
             local_settings["provider"] = {provider: ollama.provider_config(selected)}
             no_proxy = ",".join(filter(None, (base_env.get("NO_PROXY"), base_env.get("no_proxy"), "127.0.0.1")))
             base_env = {**base_env, "NO_PROXY": no_proxy, "no_proxy": no_proxy,
                         "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
         env = {**base_env, "OPENCODE_CONFIG_CONTENT": json.dumps(local_settings)}
-        command = [str(models.settings["opencode_executable"]), "run", "--dir", str(path),
+        # Popen sets the checkout as cwd. Older OpenCode releases lack --dir.
+        command = [str(models.settings["opencode_executable"]), "run",
                    "--model", model, "--format", "json", "--", task.objective]
+        if files is not None:
+            command[2:2] = ["--agent", "autodev-restricted-read"]
+            command[-1] += ("\nCall the read tool directly with the absolute path of each approved file: "
+                            + ", ".join(str(file) for file in files.values()))
         if task.acceptance_criteria:
             command[-1] += "\nAcceptance criteria. Report evidence for each item and flag gaps:\n"
             command[-1] += "\n".join(f"- {item}" for item in task.acceptance_criteria)
@@ -726,9 +818,21 @@ class WorkerRunner:
                     if failure is not None:
                         return exit_code, failure
             failure = scanner.finish()
-            if exit_code == 0 and failure is None and models.settings.get("capture_worker_answer") is True:
+            if exit_code == 0 and failure is None and (
+                    files is not None or models.settings.get("capture_worker_answer") is True):
                 stdout.seek(offsets[0])
                 payload = stdout.read(MAX_ANSWER_LOG_BYTES + 1)
+                if files is not None:
+                    observation = _restricted_read_observations(payload, path, files)
+                    upstream.atomic_write_json(folder / "read-observations.json", observation)
+                    if not all(observation["completed_reads"].values()) and not report_only:
+                        missing = [name for name, count in observation["completed_reads"].items() if not count]
+                        raise WorkerScopeViolation(
+                            f"No completed read for {', '.join(missing)}. "
+                            f"Tool stream recorded {observation['failed_reads']} failed read calls "
+                            f"and {observation['failed_tool_calls']} failed tool calls total."
+                        )
+            if exit_code == 0 and failure is None and models.settings.get("capture_worker_answer") is True:
                 answer = _final_answer(payload)
                 if answer is not None and not (
                         models.settings.get("require_worker_report") is True

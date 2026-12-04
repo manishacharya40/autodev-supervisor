@@ -21,11 +21,51 @@
       <button type="button" id="import-projects">Import projects</button>
       <button type="button" id="check-setup">Check setup</button>
       <button type="button" id="resource-settings">Resources</button>
+      <button type="button" id="phone-alert-settings">Phone alerts</button>
+      <button type="button" id="installation-chat-settings" hidden>Link ChatGPT chat</button>
       <input type="file" id="import-file" accept=".zip" hidden>
     </nav>
     <p id="control-status" role="status"></p>
     <p id="service-status" class="meta" role="status"></p>
+    <section id="installation-verification" aria-label="Installation checks" hidden></section>
     <div class="board" id="board" aria-label="Projects"></div>
+    <dialog id="installation-chat-dialog" aria-labelledby="installation-chat-title">
+      <form class="setup-form">
+        <h2 id="installation-chat-title">Link ChatGPT chat</h2>
+        <p class="meta">AutoDev uses this chat for the installation review check.</p>
+        <label>ChatGPT conversation URL<input name="conversation_url" type="url" required></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls">
+          <button type="submit">Link chat</button>
+          <button type="button" data-close>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="phone-alerts-dialog" aria-labelledby="phone-alerts-title">
+      <form class="setup-form">
+        <h2 id="phone-alerts-title">Phone alerts</h2>
+        <p class="meta">Get a phone alert when AutoDev needs you to take action. Check the dashboard for details.</p>
+        <label>Delivery method
+          <select name="provider">
+            <option value="telegram">Telegram (free)</option>
+            <option value="ntfy">Private ntfy topic</option>
+          </select>
+        </label>
+        <div data-telegram>
+          <p class="meta">Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">BotFather</a> using <code>/newbot</code>. Open your new bot’s private chat, tap Start, then send it the pairing message below.</p>
+          <label>Pairing message<input name="pairing_code" readonly></label>
+        </div>
+        <label data-ntfy hidden>ntfy server<input name="server" type="url"></label>
+        <label data-ntfy hidden>Private topic<input name="topic" maxlength="64"></label>
+        <label><span data-token-label>Telegram bot token</span><input name="token" type="password" autocomplete="off" maxlength="512"></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls">
+          <button type="submit">Send test alert and enable</button>
+          <button type="button" data-disable>Disable alerts</button>
+          <button type="button" data-close>Close</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="project-dialog">
       <form id="project-form" class="setup-form">
         <h2>Add a project</h2>
@@ -34,7 +74,16 @@
         <label>Local checkout folder<input name="checkout" required></label>
         <label>GitHub owner/repository<input name="repository" required></label>
         <label>Development branch<input name="branch" value="development" required></label>
-        <label>ChatGPT conversation URL<input type="url" name="conversation_url" required></label>
+        <label>ChatGPT Project setup
+          <select id="chatgpt-project-setup">
+            <option value="existing">Select an existing ChatGPT Project</option>
+            <option value="create">Create a ChatGPT Project</option>
+          </select>
+        </label>
+        <p id="chatgpt-project-help" class="meta">Open a review chat in an existing Project in ChatGPT Classic.</p>
+        <button type="button" id="detect-chatgpt-project">Use open ChatGPT Project</button>
+        <label>ChatGPT Project URL<input type="url" name="chatgpt_project_url"></label>
+        <label>ChatGPT review conversation URL<input type="url" name="conversation_url" required></label>
         <label>Receipt repository<input name="receipt_repository" required></label>
         <label>Receipt issue number<input type="number" name="receipt_issue" min="1" required></label>
         <label>Verified GitHub author ID<input type="number" name="receipt_author" min="1" required></label>
@@ -50,6 +99,23 @@
         <label>Code publication policy JSON<textarea name="code_policy" rows="3" placeholder="Optional exact paths and approved checks"></textarea></label>
         <p class="form-status" role="status"></p>
         <div class="controls"><button type="submit">Save project</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="handover-notice" role="alertdialog" aria-labelledby="handover-notice-title" aria-describedby="handover-notice-message">
+      <div class="setup-form">
+        <h2 id="handover-notice-title"></h2>
+        <p id="handover-notice-message"></p>
+        <form method="dialog" class="controls"><button>Dismiss</button></form>
+      </div>
+    </dialog>
+    <dialog id="backup-chats-dialog">
+      <form class="setup-form">
+        <h2>Backup chats</h2>
+        <input type="hidden" name="project">
+        <p class="meta">Create and name your chats in the same ChatGPT Project. Open each chat in ChatGPT Classic, then select “Use open chat” in its slot. AutoDev uses the slots in order.</p>
+        <div id="backup-chat-slots"></div>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save backup chats</button><button type="button" data-close>Cancel</button></div>
       </form>
     </dialog>
     <dialog id="handover-dialog">
@@ -75,7 +141,7 @@
       <form class="setup-form">
         <h2>Worker models</h2>
         <label>Task <select name="task" aria-label="Task"></select></label>
-        <p class="meta">Rank models from first choice to last. Unranked verified free models can still run. Tasks with no ranking use the project default.</p>
+        <p class="meta">Rank choices within hosted and local models. AutoDev tries eligible hosted models first. Tasks with no ranking use the project default.</p>
         <ol class="model-ranking" aria-label="Ranked models"></ol>
         <div class="model-picker">
           <label>Available models <select aria-label="Available models" id="available-models"></select></label>

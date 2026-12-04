@@ -53,14 +53,31 @@ inherits the ranking of the task it corrects. Rankings affect subsequent
 worker launches and do not change the approved task plan.
 
 Enable **Allow downloaded Ollama models as fallback** to use a verified local
-model when no hosted free model is ready, or rank a local model first for an
-individual task. AutoDev only uses the machine's loopback Ollama endpoint,
+model when no hosted free model is ready. Rankings apply within hosted or
+local models. AutoDev rechecks hosted availability at the next worker launch
+and lets an active local run finish. It uses the machine's loopback Ollama endpoint,
 verifies that a model has downloaded weights and advertises tools and a
 64K context, and excludes cloud entries. Configure Ollama in local-only mode
 with a 64K context (`OLLAMA_NO_CLOUD=1` and `OLLAMA_CONTEXT_LENGTH=65536`)
 before relying on it for unattended work. First validate the chosen model on
 a representative task on the target machine. Local inference still depends on
 available memory and the task deadline.
+
+In **Add a project**, choose whether to create a ChatGPT Project or use an
+existing one. Create new Projects in ChatGPT Classic. Open its first review
+chat and use **Use open ChatGPT Project** to fill both URLs.
+
+Use **Backup chats** on the project card to select up to five existing chats
+in the same ChatGPT Project. Name them `backup-1` through `backup-5`, open each
+one in ChatGPT Classic, and choose **Use open chat** in its slot. When a backup
+is needed, the dashboard opens a notification naming the chat. Open it in
+Classic. AutoDev verifies its exact URL and continues without another click
+unless the previous send was blocked. It advances in slot order after
+detecting a conversation limit and verifying the receiving chat's handover
+acknowledgment. Unsent work continues on the new chat. An overdue review gets a
+new request for the same evidence unless the original verified receipt arrives
+before activation. When the last chat fills, create another chat in the same
+Project and add it under **Backup chats** to resume.
 
 The model discovery, zero-cost eligibility, cooldown, and checkpoint routines
 come from `tools/supervisor_bridge/model_failover.py` at ATM Pro source commit

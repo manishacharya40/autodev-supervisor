@@ -5,6 +5,11 @@ const globalControls = document.querySelector("#global-controls");
 const controlStatus = document.querySelector("#control-status");
 const projectDialog = document.querySelector("#project-dialog");
 const handoverDialog = document.querySelector("#handover-dialog");
+const backupChatsDialog = document.querySelector("#backup-chats-dialog");
+const handoverNoticeDialog = document.querySelector("#handover-notice");
+const shownHandoverNotices = new Set();
+const phoneAlertsDialog = document.querySelector("#phone-alerts-dialog");
+let phoneAlerts;
 const resourceDialog = document.querySelector("#resource-dialog");
 const modelDialog = document.querySelector("#model-dialog");
 const taskPicker = modelDialog.querySelector("[name=task]");
@@ -99,8 +104,10 @@ function setupForm(dialog, path, transform) {
       await request(path, transform(Object.fromEntries(new FormData(form))));
       dialog.close();
       controlStatus.textContent = path === "/api/handover" ? "Handover prepared. Waiting for the new supervisor."
+        : path === "/api/installation-chat" ? "Chat linked. Installation checks will start automatically."
         : path === "/api/resources" ? "Resource settings saved."
-        : path === "/api/model-preferences" ? "Model choices saved." : "Project saved.";
+        : path === "/api/model-preferences" ? "Model choices saved."
+        : path === "/api/backup-chats" ? "Backup chats saved." : "Project saved.";
       await refresh();
     } catch (error) {
       status.textContent = error.message;
@@ -109,6 +116,68 @@ function setupForm(dialog, path, transform) {
     }
   });
 }
+
+const installationChatButton = document.querySelector("#installation-chat-settings");
+const installationChatDialog = document.querySelector("#installation-chat-dialog");
+installationChatButton.addEventListener("click", () => installationChatDialog.showModal());
+setupForm(installationChatDialog, "/api/installation-chat", data => data);
+
+const phoneForm = phoneAlertsDialog.querySelector("form");
+const phoneStatus = phoneForm.querySelector(".form-status");
+const phoneEnable = phoneForm.querySelector("button[type=submit]");
+const phoneDisable = phoneForm.querySelector("[data-disable]");
+function updatePhoneProvider() {
+  const telegram = phoneForm.elements.provider.value === "telegram";
+  phoneForm.querySelector("[data-telegram]").hidden = !telegram;
+  for (const label of phoneForm.querySelectorAll("[data-ntfy]")) {
+    label.hidden = telegram;
+    label.querySelector("input").disabled = telegram;
+    label.querySelector("input").required = !telegram;
+  }
+  phoneForm.querySelector("[data-token-label]").textContent = telegram ? "Telegram bot token" : "Publish access token";
+  const savedProvider = phoneAlerts?.provider ?? "ntfy";
+  phoneForm.elements.token.placeholder = phoneAlerts?.enabled && savedProvider === phoneForm.elements.provider.value
+    ? "Leave blank to reuse the saved token" : "";
+}
+phoneForm.elements.provider.addEventListener("change", () => {
+  phoneForm.elements.token.value = "";
+  updatePhoneProvider();
+});
+document.querySelector("#phone-alert-settings").addEventListener("click", () => {
+  phoneForm.reset();
+  phoneForm.elements.provider.value = phoneAlerts?.enabled ? phoneAlerts.provider ?? "ntfy" : "telegram";
+  phoneForm.elements.pairing_code.value = "autodev-" + crypto.randomUUID().replaceAll("-", "");
+  phoneForm.elements.server.value = phoneAlerts?.server ?? "https://ntfy.sh";
+  phoneForm.elements.topic.value = phoneAlerts?.topic ?? "";
+  updatePhoneProvider();
+  phoneDisable.disabled = !phoneAlerts?.enabled;
+  phoneStatus.textContent = phoneAlerts?.enabled ? phoneAlerts.last ?? "Phone alerts are enabled." : "";
+  phoneAlertsDialog.showModal();
+});
+phoneForm.querySelector("[data-close]").addEventListener("click", () => phoneAlertsDialog.close());
+async function setPhoneAlerts(enabled) {
+  phoneEnable.disabled = phoneDisable.disabled = true;
+  phoneStatus.textContent = enabled ? "Sending a test alert…" : "";
+  try {
+    const response = await request(enabled ? "/api/phone-alerts" : "/api/phone-alerts/disable",
+      enabled ? Object.fromEntries(new FormData(phoneForm)) : {});
+    phoneAlerts = await response.json();
+    const provider = phoneAlerts.provider === "telegram" ? "Telegram" : "ntfy";
+    phoneStatus.textContent = enabled ? `Test accepted by ${provider}. Check that it appeared on your phone.` : "Phone alerts are disabled.";
+    phoneForm.elements.token.value = "";
+    updatePhoneProvider();
+  } catch (error) {
+    phoneStatus.textContent = error.message;
+  } finally {
+    phoneEnable.disabled = false;
+    phoneDisable.disabled = !phoneAlerts?.enabled;
+  }
+}
+phoneForm.addEventListener("submit", event => {
+  event.preventDefault();
+  setPhoneAlerts(true);
+});
+phoneDisable.addEventListener("click", () => setPhoneAlerts(false));
 setupForm(projectDialog, "/api/projects", data => {
   for (const field of ["receipt_issue", "receipt_author", "receipt_app"]) data[field] = Number(data[field]);
   for (const field of ["plan", "memory", "code_policy"]) {
@@ -120,7 +189,84 @@ setupForm(projectDialog, "/api/projects", data => {
   data.allow_dynamic_code_corrections = data.allow_dynamic_code_corrections === "on";
   return data;
 });
+document.querySelector("#chatgpt-project-setup").addEventListener("change", event => {
+  document.querySelector("#chatgpt-project-help").textContent = event.target.value === "create"
+    ? "Choose New project in ChatGPT Classic, name it, and open its first review chat."
+    : "Open a review chat in an existing Project in ChatGPT Classic.";
+});
+document.querySelector("#detect-chatgpt-project").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  const form = projectDialog.querySelector("form");
+  const status = form.querySelector(".form-status");
+  button.disabled = true;
+  try {
+    const response = await request("/api/chatgpt-project", {});
+    const data = await response.json();
+    form.elements.chatgpt_project_url.value = data.chatgpt_project_url;
+    form.elements.conversation_url.value = data.conversation_url;
+    status.textContent = "ChatGPT Project and review chat selected.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 setupForm(handoverDialog, "/api/handover", data => data);
+setupForm(backupChatsDialog, "/api/backup-chats", data => ({
+  project: data.project,
+  chats: Array.from({length: 5}, (_, index) => ({
+    name: data[`backup-name-${index}`].trim(),
+    url: data[`backup-url-${index}`].trim()
+  })).filter(chat => chat.url)
+}));
+
+function openBackupChats(project) {
+  const form = backupChatsDialog.querySelector("form");
+  const slots = form.querySelector("#backup-chat-slots");
+  const feedback = form.querySelector(".form-status");
+  const pool = project.supervisor.backup_chats;
+  form.elements.project.value = project.id;
+  feedback.textContent = "";
+  slots.replaceChildren();
+  for (let index = 0; index < 5; index++) {
+    const saved = pool?.available[index];
+    const group = node("fieldset", null, "controls");
+    group.append(node("legend", `Backup slot ${index + 1}`));
+    const name = node("input");
+    name.name = `backup-name-${index}`;
+    name.maxLength = 120;
+    name.value = saved?.name ?? `backup-${(pool?.used_count ?? 0) + index + 1}`;
+    const nameLabel = node("label", "Chat name");
+    nameLabel.append(name);
+    const url = node("input");
+    url.type = "url";
+    url.name = `backup-url-${index}`;
+    url.value = saved?.url ?? "";
+    const urlLabel = node("label", "Conversation URL");
+    urlLabel.append(url);
+    const select = node("button", "Use open chat");
+    select.type = "button";
+    select.addEventListener("click", async () => {
+      select.disabled = true;
+      try {
+        const response = await request("/api/chatgpt-project", {});
+        const selected = await response.json();
+        if (selected.chatgpt_project_url !== project.chatgpt_project_url) {
+          throw new Error("Select a chat inside this ChatGPT Project.");
+        }
+        url.value = selected.conversation_url;
+        feedback.textContent = `Chat selected for slot ${index + 1}.`;
+      } catch (error) {
+        feedback.textContent = error.message;
+      } finally {
+        select.disabled = false;
+      }
+    });
+    group.append(nameLabel, urlLabel, select);
+    slots.append(group);
+  }
+  backupChatsDialog.showModal();
+}
 setupForm(resourceDialog, "/api/resources", data => Object.fromEntries(
   Object.entries(data).map(([name, value]) => [name, Number(value)])));
 setupForm(modelDialog, "/api/model-preferences", data => ({
@@ -277,6 +423,36 @@ async function control(action, project) {
     await refresh();
   }
 }
+function handoverNotice(project) {
+  const state = project.supervisor;
+  if (state?.mode !== "running") return null;
+  const handover = state.handover;
+  if (handover?.activated_at === null) {
+    if (!handover.open_chat || !["ready", "blocked"].includes(handover.delivery)) return null;
+    const followUp = handover.delivery === "blocked"
+      ? "Click Retry handover after opening it." : "AutoDev will continue once it verifies the chat.";
+    return {
+      key: `${project.id}:${handover.generation}:${handover.delivery}`,
+      title: `Open ${handover.open_chat} in Classic`,
+      message: `For ${project.name}, open ${handover.open_chat} in ChatGPT Classic. ${followUp}`
+    };
+  }
+  if (!state.backup_chats?.full || state.backup_chats.available.length) return null;
+  return {
+    key: `${project.id}:${state.generation}:exhausted`,
+    title: "New ChatGPT chat needed",
+    message: `For ${project.name}, create a new chat in the same ChatGPT Project and select it under Backup chats.`
+  };
+}
+
+function showHandoverNotice(notice) {
+  handoverNoticeDialog.querySelector("#handover-notice-title").textContent = notice.title;
+  handoverNoticeDialog.querySelector("#handover-notice-message").textContent = notice.message;
+  handoverNoticeDialog.dataset.key = notice.key;
+  handoverNoticeDialog.showModal();
+  shownHandoverNotices.add(notice.key);
+}
+
 function renderProject(project, open) {
   const item = node("article", null, "project");
   const info = node("div");
@@ -284,19 +460,29 @@ function renderProject(project, open) {
   const supervisor = node("div");
   supervisor.append(node("span", "ChatGPT supervisor", "label"));
   const state = project.supervisor;
+  const notice = handoverNotice(project);
   const review = state?.review;
   const handover = state?.handover;
   const awaitingHandover = handover && handover.activated_at === null;
+  const pool = state?.backup_chats;
+  const backupsExhausted = pool?.full && !pool.available.length && !awaitingHandover;
   const receiptOverdue = ["submitted", "uncertain"].includes(review?.state)
     && Date.now() - new Date(review.updated_at).valueOf() > 5 * 60 * 1000;
   const supervisorState = !project.registered ? ["Setup needed", "wait"]
-    : awaitingHandover ? ["Handing over", "wait"]
     : state.mode === "stopped" ? ["Stopped", "wait"]
     : state.mode === "paused" ? ["Paused", "wait"]
+    : awaitingHandover ? [notice ? "Open backup chat" : "Handing over", "wait"]
+    : backupsExhausted ? ["New ChatGPT chat needed", "error"]
+    : pool?.full ? ["Preparing backup chat", "wait"]
     : receiptOverdue ? ["Review receipt overdue", "error"]
     : (supervisorLabels[review?.state] ?? ["No review recorded", ""]);
   supervisor.append(badge(supervisorState));
   if (review?.task_id) supervisor.append(node("p", review.task_id, "meta"));
+  if (notice) {
+    supervisor.append(node("p", notice.message, "meta"));
+  } else if (pool) {
+    supervisor.append(node("p", `${pool.available.length} backup chats ready`, "meta"));
+  }
 
   const worker = node("div");
   worker.append(node("span", "OpenCode worker", "label"));
@@ -348,10 +534,35 @@ function renderProject(project, open) {
       }
     });
     actions.append(handoverButton);
+    if (notice) {
+      const instructions = node("button", "Handover instructions");
+      instructions.type = "button";
+      instructions.addEventListener("click", () => showHandoverNotice(notice));
+      actions.append(instructions);
+    }
+    if (project.chatgpt_project_url) {
+      const backups = node("button", "Backup chats");
+      backups.type = "button";
+      backups.addEventListener("click", () => openBackupChats(project));
+      actions.append(backups);
+    }
     const check = node("button", "Check connection");
     check.type = "button";
     check.addEventListener("click", () => setupCheck(project.id));
     actions.append(check);
+    if (state.mode === "running" && !awaitingHandover && review?.state === "blocked" && review.send_attempts >= 4) {
+      const retry = node("button", "Retry review");
+      retry.type = "button";
+      retry.addEventListener("click", async () => {
+        try {
+          await request("/api/review/retry", {project:project.id, request_id:review.request_id});
+          await refresh();
+        } catch (error) {
+          controlStatus.textContent = error.message;
+        }
+      });
+      actions.append(retry);
+    }
     const models = node("button", "Worker models");
     models.type = "button";
     models.addEventListener("click", () => openModelEditor(project));
@@ -512,6 +723,7 @@ async function refresh() {
     const response = await fetch("/api/status", {cache:"no-store"});
     if (!response.ok) throw new Error("Status unavailable");
     const state = await response.json();
+    phoneAlerts = state.phone_alerts;
     resourcePolicy = state.resources;
     const runtime = state.runtime;
     const health = Object.entries(state.health ?? {})
@@ -524,6 +736,20 @@ async function refresh() {
     const serviceStatus = document.querySelector("#service-status");
     serviceStatus.textContent = badge;
     serviceStatus.title = runtime ? [runtime.executable, runtime.module, `PID ${runtime.pid}`].join("\n") : "";
+    const installation = document.querySelector("#installation-verification");
+    installationChatButton.hidden = !state.installation_chat_needed;
+    const checks = state.installation_verification?.checks;
+    installation.hidden = !checks;
+    if (checks) {
+      const list = node("ul", null, "meta");
+      const labels = {opencode: "OpenCode", chatgpt: "ChatGPT review", telegram: "Telegram", ollama: "Ollama"};
+      const results = {pending: "Pending", running: "Checking", passed: "Passed",
+        failed: "Failed", unavailable: "Unavailable"};
+      for (const [key, check] of Object.entries(checks)) {
+        list.append(node("li", [labels[key], results[check.state], check.detail].filter(Boolean).join(" · ")));
+      }
+      installation.replaceChildren(node("h2", "Installation checks"), list);
+    }
     const selected = document.activeElement?.dataset;
     const open = new Set([...board.querySelectorAll("details[open]")].map(item => item.dataset.project));
     controlToken = state.control_token;
@@ -534,6 +760,12 @@ async function refresh() {
     count.textContent = `${state.projects.length} ${state.projects.length === 1 ? "project" : "projects"}`;
     updated.textContent = `Updated ${date(state.observed_at)}`;
     board.replaceChildren(...state.projects.map(project => renderProject(project, open)));
+    const notices = state.projects.map(handoverNotice).filter(Boolean);
+    if (handoverNoticeDialog.open && !notices.some(notice => notice.key === handoverNoticeDialog.dataset.key)) {
+      handoverNoticeDialog.close();
+    }
+    const newNotice = notices.find(notice => !shownHandoverNotices.has(notice.key));
+    if (newNotice && !document.querySelector("dialog[open]")) showHandoverNotice(newNotice);
     if (!state.projects.length) board.append(node("p", "No projects are configured.", "empty"));
     if (selected?.action) {
       const same = [...document.querySelectorAll("button[data-action]")].find(button =>

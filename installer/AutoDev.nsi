@@ -30,6 +30,9 @@ Section "AutoDev Supervisor"
   !ifdef RELEASE_METADATA
     File "${RELEASE_METADATA}"
   !endif
+  !ifdef FIRST_RUN_SANDBOX
+    File "${FIRST_RUN_SANDBOX}"
+  !endif
   SetOutPath "$INSTDIR\versions\${RELEASE}\docs"
   File /r "..\docs\*.*"
   SetOutPath "$INSTDIR"

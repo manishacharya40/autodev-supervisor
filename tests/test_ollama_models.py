@@ -1,5 +1,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -32,9 +33,10 @@ class OllamaModelTests(unittest.TestCase):
         cost = {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}
         payload = {"cost": cost, "limit": {"context": 200000}, "capabilities": {"toolcall": True}}
         hosted = upstream.ModelInfo.from_payload("opencode/free", payload, "verbose")
+        second = upstream.ModelInfo.from_payload("opencode/second-free", payload, "verbose")
         paid = upstream.ModelInfo.from_payload("opencode/paid", {**payload, "cost": {**cost, "input": 1}}, "verbose")
         local = upstream.ModelInfo.from_payload("ollama-local/qwen:4b", payload, "local")
-        catalog = upstream.DiscoveryResult([hosted, paid], "verbose", [], True, None, True, upstream.utc_now())
+        catalog = upstream.DiscoveryResult([hosted, second, paid], "verbose", [], True, None, True, upstream.utc_now())
         with (TemporaryDirectory() as temp,
               patch.object(upstream, "discover_models", return_value=catalog),
               patch.object(ollama, "local_models", return_value=[local]) as local_catalog):
@@ -43,15 +45,31 @@ class OllamaModelTests(unittest.TestCase):
             self.assertEqual(pool.select()[0], hosted)
             local_catalog.assert_not_called()
             pool.settings["model_preferred"] = [local.qualified_id, hosted.qualified_id]
-            self.assertEqual(pool.select()[0], local)
-            self.assertEqual(pool.select(tried={local.qualified_id})[0], hosted)
-            pool.settings["model_preferred"] = [hosted.qualified_id]
+            self.assertEqual(pool.select()[0], hosted)
+            local_catalog.assert_not_called()
+            now = time.time()
+            timeout = upstream.ModelFailure("worker_timeout", "fixture deadline")
+            pool.record_model_failure(hosted, timeout, now=now)
+            self.assertEqual(pool.select()[0], second)
+            local_catalog.assert_not_called()
+            pool.record_model_failure(second, timeout, now=now)
+            self.assertEqual(pool.select(), (local, "local_ollama"))
+            with patch.object(upstream.time, "time", return_value=now + 301):
+                self.assertEqual(pool.select()[0], hosted)
             pool.record_confirmed_account_quota("fixture hold", 4_000_000_000)
             self.assertEqual(pool.select()[0], local)
             pool.record_model_failure(local, upstream.ModelFailure("worker_timeout", "fixture deadline"))
             with self.assertRaises(upstream.ProviderUnavailable):
                 pool.select()
             self.assertNotIn(local.qualified_id, pool.health.load().get("models", {}))
+
+            local_catalog.side_effect = upstream.ProviderUnavailable("ollama_unavailable")
+            now = time.time()
+            with (patch.object(upstream.time, "time", return_value=now),
+                  self.assertRaises(upstream.ProviderUnavailable) as wait):
+                pool.select()
+            self.assertEqual(wait.exception.reason, "all_hosted_and_local_models_unavailable")
+            self.assertEqual(wait.exception.retry_at, now + 60)
 
     def test_local_opencode_configuration_points_only_to_loopback(self):
         config = ollama.provider_config("qwen:4b")

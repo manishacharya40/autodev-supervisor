@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import secrets
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import zipfile
 
+from . import first_run, phone_alerts
 from .canvas import conversation_status
 from .desktop import WindowsDesktop
 from .github import GitHubReader, IssueReceiptReader, _repository, _safe_path
@@ -21,7 +23,10 @@ from .model_failover import atomic_write_json
 from .opencode_models import OpenCodeModels, model_preferences, model_preferences_file, validate_ranking
 from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
 from .resources import resource_policy
-from .routing import CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, conversation_identity, desktop_lock
+from .routing import (
+    CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, chatgpt_project_identity, conversation_identity,
+    desktop_lock,
+)
 from .standing import StandingPlan
 
 ASSETS = {
@@ -65,7 +70,7 @@ def _latest_worker(root: Path, project_id: str) -> dict | None:
             "publication_retry": publication_retry, "publication_phase": publication_phase}
 
 
-def _read_reviews(database: Path) -> dict:
+def _read_reviews(database: Path, *, manual_backups: bool = True) -> dict:
     if not database.is_file():
         return {}
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
@@ -74,11 +79,17 @@ def _read_reviews(database: Path) -> dict:
         has_dispatch = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_events'"
         ).fetchone() is not None
+        has_chat_pools = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_chat_pools'"
+        ).fetchone() is not None
+        has_delivery_time = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='handover_delivery_times'"
+        ).fetchone() is not None
         result = {}
         for project in db.execute("SELECT project_id,repository,conversation_url,generation,paused FROM projects"):
             key = project["project_id"]
             latest = db.execute("""
-                SELECT task_id,state,verdict,evidence_commit,receipt_id,
+                SELECT task_id,state,verdict,evidence_commit,receipt_id,request_id,send_attempts,
                     (SELECT recorded_at FROM events e WHERE e.request_id=reviews.request_id
                      ORDER BY sequence DESC LIMIT 1) AS updated_at
                 FROM reviews
@@ -96,7 +107,7 @@ def _read_reviews(database: Path) -> dict:
                 WHERE r.project_id=? ORDER BY e.sequence DESC LIMIT 30
             """, (key,))]
             handover = db.execute("""
-                SELECT generation,activated_at,COALESCE(d.state,'ready') AS delivery
+                SELECT generation,activated_at,conversation_url,COALESCE(d.state,'ready') AS delivery
                 FROM handovers LEFT JOIN handover_deliveries d USING(project_id,generation)
                 WHERE project_id=? ORDER BY generation DESC LIMIT 1
             """, (key,)).fetchone()
@@ -108,22 +119,34 @@ def _read_reviews(database: Path) -> dict:
                 SELECT task_id,state,reason,retry_at,recorded_at FROM dispatch_events
                 WHERE project_id=? ORDER BY recorded_at DESC, sequence DESC LIMIT 30
             """, (key,))] if has_dispatch else []
+            handover_status = dict(handover) if handover else None
+            if handover_status:
+                destination = handover_status.pop("conversation_url")
+                if has_delivery_time and not handover_status["activated_at"]:
+                    time_row = db.execute("""
+                        SELECT updated_at FROM handover_delivery_times WHERE project_id=? AND generation=?
+                    """, (key, handover_status["generation"])).fetchone()
+                    handover_status["delivery_at"] = time_row[0] if time_row else None
+                if has_chat_pools and manual_backups and not handover_status["activated_at"]:
+                    handover_status["open_chat"] = ReviewRouter.read_backup_chat_name(db, key, destination) or None
             result[key] = {
                 "repository": project["repository"], "conversation_url": project["conversation_url"],
                 "generation": project["generation"], "mode": ProjectMode(project["paused"]).name.lower(),
                 "review": dict(latest) if latest else None,
                 "reviewed": totals["reviewed"], "pending": totals["pending"],
-                "handover": dict(handover) if handover else None, "activity": activity, "history": history,
+                "handover": handover_status, "activity": activity, "history": history,
                 "dispatch_activity": dispatch_activity,
+                "backup_chats": ReviewRouter.chat_pool(db, key, project["generation"]) if has_chat_pools else None,
             }
         return result
 
 
-def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
+def snapshot(config: Path, *, include_canvas: bool = True, phone_settings_data: Path | None = None) -> dict:
     config = config.resolve()
     settings = json.loads(config.read_text(encoding="utf-8-sig"))
     root = (config.parent / settings["state"]).resolve()
-    reviews = _read_reviews(root / "reviews.sqlite3")
+    reviews = _read_reviews(root / "reviews.sqlite3",
+                            manual_backups=not (settings.get("review_browser") or os.environ.get("AUTODEV_REVIEW_BROWSER")))
     rows = []
     seen = set()
     for project in settings["projects"]:
@@ -133,7 +156,7 @@ def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
         seen.add(key)
         actual = reviews.get(key)
         conversation = actual["conversation_url"] if actual else project["conversation_url"]
-        conversation_identity(conversation)
+        chat_project, _ = conversation_identity(conversation)
         canvas = None
         try:
             dispatch = json.loads((root / "dispatch" / f"{key}.json").read_text(encoding="utf-8"))
@@ -149,6 +172,7 @@ def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
             "repository": actual["repository"] if actual else project["repository"],
             "branch": project["branch"], "conversation_url": conversation,
             "registered": actual is not None,
+            "chatgpt_project_url": f"https://chatgpt.com{chat_project}/project" if chat_project else None,
             "supervisor": actual,
             "dispatch": dispatch,
             "worker": _latest_worker(root, key), "canvas": canvas,
@@ -188,6 +212,8 @@ def snapshot(config: Path, *, include_canvas: bool = True) -> dict:
         pass
     return {"observed_at": now.isoformat(), "projects": rows, "service": service,
             "runtime": runtime, "health": health,
+            "phone_alerts": phone_alerts.status(config.parent, settings_data=phone_settings_data),
+            "installation_verification": first_run.status(config.parent),
             "resources": resource_policy(settings.get("resources", {}))}
 
 
@@ -220,12 +246,14 @@ def dependency_check(settings: dict, selected: str | None) -> dict:
     return result
 
 
-def handler_for(config: Path):
+def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify_installation: bool = False):
+    alerts_data = phone_settings_data or config.parent
     action_token = secrets.token_urlsafe(32)
     control_paths = {f"/api/control/{action}": action for action in CONTROL_TRANSITIONS}
-    local_actions = {"/api/projects", "/api/handover", "/api/handover/retry",
+    local_actions = {"/api/projects", "/api/handover", "/api/handover/retry", "/api/review/retry",
                      "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources",
-                     "/api/model-options", "/api/model-preferences"}
+                     "/api/model-options", "/api/model-preferences", "/api/chatgpt-project", "/api/backup-chats",
+                     "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -234,7 +262,11 @@ def handler_for(config: Path):
                 return
             if self.path == "/api/status":
                 try:
-                    payload = json.dumps({**snapshot(config), "control_token": action_token}).encode()
+                    current = snapshot(config, phone_settings_data=alerts_data)
+                    link_needed = (verify_installation and not current["projects"]
+                                   and not (config.parent / first_run.BINDING).exists())
+                    payload = json.dumps({**current, "installation_chat_needed": link_needed,
+                                          "control_token": action_token}).encode()
                 except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                     self._send(503, "application/json", b'{"error":"Local project state is unavailable."}')
                     return
@@ -268,7 +300,8 @@ def handler_for(config: Path):
                 if self.path == "/api/export":
                     self._send(200, "application/zip", export_projects(config))
                     return
-                limit = 32768 if self.path in {"/api/projects", "/api/model-preferences"} else 512
+                limit = 32768 if self.path in {"/api/projects", "/api/model-preferences", "/api/backup-chats",
+                                               "/api/phone-alerts"} else 512
                 if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= limit:
                     raise ValueError("Invalid request")
                 body = json.loads(self.rfile.read(length))
@@ -306,6 +339,37 @@ def handler_for(config: Path):
         def _local_action(self, body):
             settings = json.loads(config.read_text(encoding="utf-8-sig"))
             root = (config.parent / settings["state"]).resolve()
+            if self.path == "/api/phone-alerts":
+                phone_alerts.enable_and_test(alerts_data, body)
+                return phone_alerts.status(config.parent, settings_data=alerts_data)
+            if self.path == "/api/phone-alerts/disable":
+                (alerts_data / phone_alerts.SETTINGS).unlink(missing_ok=True)
+                return phone_alerts.status(config.parent, settings_data=alerts_data)
+            if self.path == "/api/installation-chat":
+                if not verify_installation:
+                    raise ValueError("This build does not run installation checks.")
+                with desktop_lock(config.with_suffix(".setup.lock")):
+                    current = json.loads(config.read_bytes())
+                    if current["projects"]:
+                        raise ValueError("Installation verification already uses your linked project chat.")
+                    first_run.link(config.parent, body.get("conversation_url"))
+                return {"linked": True}
+            if self.path == "/api/chatgpt-project":
+                try:
+                    conversation = WindowsDesktop.discover_open_chat()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    raise ValueError("Open a conversation inside the ChatGPT Project in ChatGPT Classic.") from exc
+                project, _ = conversation_identity(conversation)
+                if project is None:
+                    raise ValueError("The selected conversation is outside a ChatGPT Project.")
+                return {"chatgpt_project_url": f"https://chatgpt.com{project}/project",
+                        "conversation_url": conversation}
+            if self.path == "/api/backup-chats":
+                key = body["project"]
+                if not any(row["id"] == key for row in settings["projects"]):
+                    raise ValueError("Project is not configured.")
+                ReviewRouter(root / "reviews.sqlite3").set_backup_chats(key, body["chats"])
+                return {"project": key}
             if self.path in {"/api/model-options", "/api/model-preferences"}:
                 key = body["project"]
                 project = next((row for row in settings["projects"] if row["id"] == key), None)
@@ -370,6 +434,12 @@ def handler_for(config: Path):
                 reader = IssueReceiptReader(_repository(body["receipt_repository"]),
                                             body["receipt_issue"], body["receipt_author"], body["receipt_app"])
                 project = {field: body[field] for field in ("id", "name", "checkout", "branch", "conversation_url")}
+                if body.get("chatgpt_project_url"):
+                    selected = body["chatgpt_project_url"]
+                    if (not isinstance(selected, str)
+                            or chatgpt_project_identity(selected) != conversation_identity(project["conversation_url"])[0]):
+                        raise ValueError("The review conversation must belong to the selected ChatGPT Project")
+                    project["chatgpt_project_url"] = selected
                 project.update(repository=repository, evidence_root="exchange",
                                receipts={"repository": reader.repository, "issue": reader.issue,
                                          "author_id": reader.author_id, "app_id": reader.app_id},
@@ -412,6 +482,8 @@ def handler_for(config: Path):
                         raise ValueError("Project ID, conversation and checkout must be unique.")
                     router = ReviewRouter(root / "reviews.sqlite3")
                     router.register(key, project["name"], repository, project["conversation_url"], reader.source)
+                    if conversation_identity(project["conversation_url"])[0]:
+                        router.set_backup_chats(key, [])
                     settings["projects"].append(project)
                     atomic_write_json(config, settings)
                 return {"project": key}
@@ -422,6 +494,8 @@ def handler_for(config: Path):
             router = ReviewRouter(root / "reviews.sqlite3")
             if self.path == "/api/handover/retry":
                 router.retry_handover(key)
+            elif self.path == "/api/review/retry":
+                router.retry_known_block(body["request_id"], project_id=key)
             else:
                 HandoverService(root, router).prepare(project, body["conversation_url"])
             return {"project": key}

@@ -116,7 +116,8 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
                 raise ValueError("The approved code diff exceeds the evidence size limit")
         commit = _stage_bundle(task, bundle, code if approved_paths else baseline, code,
                                source["model"], answer, changes, test_result, diff,
-                               source.get("started_at"), source.get("updated_at"))
+                               source.get("started_at"), source.get("updated_at"),
+                               read_observations=source.get("read_observations"))
         atomic_write_json(checkpoint, {"task": expected, "bundle": bundle, "commit": commit, "parent": parent,
                                        "answer_digest": answer_digest, "code_commit": code if approved_paths else baseline,
                                        "code_policy": policy})
@@ -299,7 +300,7 @@ def _check_base(checkout: Path, baseline: str, parent: str, root: str) -> None:
 def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, model: str | None,
                   answer: bytes | None = None, changes: list[str] | None = None,
                   test_result: str = "", diff: bytes | None = None, started: str | None = None,
-                  finished: str | None = None) -> str:
+                  finished: str | None = None, *, read_observations: dict | None = None) -> str:
     def document(value) -> bytes:
         return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -322,6 +323,8 @@ def _stage_bundle(task: WorkerTask, bundle: str, baseline: str, parent: str, mod
         files["implementation_summary.md"] += b"The captured final response is in worker_answer.txt.\n"
     if diff is not None:
         files["changes.diff"] = diff
+    if read_observations is not None:
+        files["read_observations.json"] = document(read_observations)
     files["manifest.json"] = document({"file_count": len(files), "files": [
         {"path": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
         for name, content in sorted(files.items())
