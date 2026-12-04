@@ -22,11 +22,11 @@ def model_preferences_file(root: Path, project: str) -> Path:
     return root / "model-preferences" / f"{project}.json"
 
 
-def model_preferences(root: Path, project: str) -> dict:
+def model_preferences(root: Path, project: str, *, defaults: dict | None = None) -> dict:
     try:
         return json.loads(model_preferences_file(root, project).read_bytes())
     except FileNotFoundError:
-        return {"ollama_fallback": False, "rankings": {}}
+        return defaults if defaults is not None else {"ollama_fallback": False, "rankings": {}}
 
 
 def validate_ranking(value, provider: str) -> list[str]:

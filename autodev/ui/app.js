@@ -4,6 +4,8 @@ const updated = document.querySelector("#updated");
 const globalControls = document.querySelector("#global-controls");
 const controlStatus = document.querySelector("#control-status");
 const projectDialog = document.querySelector("#project-dialog");
+const projectForm = projectDialog.querySelector("form");
+const saveTemplateDialog = document.querySelector("#save-template-dialog");
 const handoverDialog = document.querySelector("#handover-dialog");
 const backupChatsDialog = document.querySelector("#backup-chats-dialog");
 const handoverNoticeDialog = document.querySelector("#handover-notice");
@@ -127,6 +129,7 @@ function setupForm(dialog, path, transform) {
       await request(path, transform(Object.fromEntries(new FormData(form))));
       dialog.close();
       controlStatus.textContent = path === "/api/handover" ? "Handover prepared. Waiting for the new supervisor."
+        : path === "/api/project-templates" ? "Template saved."
         : path === "/api/installation-chat" ? "Chat linked. Installation checks will start automatically."
         : path === "/api/resources" ? "Resource settings saved."
         : path === "/api/model-preferences" ? "Model choices saved."
@@ -211,6 +214,58 @@ setupForm(projectDialog, "/api/projects", data => {
   data.allow_dynamic_readonly_corrections = data.allow_dynamic_readonly_corrections === "on";
   data.allow_dynamic_code_corrections = data.allow_dynamic_code_corrections === "on";
   return data;
+});
+setupForm(saveTemplateDialog, "/api/project-templates", data => ({...data, operation:"save"}));
+
+const templatePicker = projectForm.elements.template;
+const templateRow = document.querySelector("#template-picker-row");
+let appliedTemplate = "";
+async function openProjectForm() {
+  projectForm.reset();
+  appliedTemplate = "";
+  const feedback = projectForm.querySelector(".form-status");
+  feedback.textContent = "";
+  templateRow.hidden = true;
+  templatePicker.replaceChildren(new Option("No template", ""));
+  projectDialog.showModal();
+  try {
+    const response = await request("/api/project-templates", {operation:"list"});
+    const {templates} = await response.json();
+    templatePicker.append(...templates.map(template => new Option(template.name, template.id)));
+    templateRow.hidden = !templates.length;
+  } catch (error) {
+    feedback.textContent = error.message;
+  }
+}
+
+templatePicker.addEventListener("change", async () => {
+  const feedback = projectForm.querySelector(".form-status");
+  const saveProject = projectForm.querySelector("button[type=submit]");
+  const templateId = templatePicker.value;
+  saveProject.disabled = true;
+  templatePicker.disabled = true;
+  try {
+    const template = templateId
+      ? await (await request("/api/project-templates", {operation:"load", template:templateId})).json()
+      : {};
+    for (const field of ["plan", "code_policy"]) {
+      const value = template[field];
+      projectForm.elements[field].value = value?.length || (value && !Array.isArray(value))
+        ? JSON.stringify(value, null, 2) : "";
+    }
+    for (const field of ["publish_worker_answer", "allow_dynamic_readonly_corrections", "allow_dynamic_code_corrections"]) {
+      projectForm.elements[field].checked = Boolean(template[field]);
+    }
+    projectForm.elements.provider.value = template.provider ?? projectForm.elements.provider.defaultValue;
+    appliedTemplate = templateId;
+    feedback.textContent = templateId ? "Review the loaded plan and rules before saving this project." : "";
+  } catch (error) {
+    templatePicker.value = appliedTemplate;
+    feedback.textContent = error.message;
+  } finally {
+    templatePicker.disabled = false;
+    saveProject.disabled = false;
+  }
 });
 document.querySelector("#chatgpt-project-setup").addEventListener("change", event => {
   document.querySelector("#chatgpt-project-help").textContent = event.target.value === "create"
@@ -382,7 +437,7 @@ document.querySelector("#resource-settings").addEventListener("click", () => {
   }
   resourceDialog.showModal();
 });
-document.querySelector("#add-project").addEventListener("click", () => projectDialog.showModal());
+document.querySelector("#add-project").addEventListener("click", openProjectForm);
 document.querySelector("#check-setup").addEventListener("click", () => setupCheck());
 document.querySelector("#export-projects").addEventListener("click", async () => {
   try {
@@ -626,6 +681,7 @@ function renderProject(project, open) {
   const checkpoint = project.worker;
   const phase = checkpoint?.publication_phase?.state;
   const workerState = checkpoint?.heartbeat_stale ? ["Worker heartbeat overdue", "error"]
+    : state?.mode === "running" && checkpoint?.progress_stalled ? ["No recent worker progress", "wait"]
     : checkpoint?.publication_retry ? (checkpoint.publication_retry.retry_at
       ? ["Publication retry", "wait"] : ["Publication retries exhausted", "error"])
     : project.dispatch?.state === "blocked" ? ["Blocked", "error"]
@@ -728,6 +784,18 @@ function renderProject(project, open) {
     models.type = "button";
     models.addEventListener("click", () => openModelEditor(project));
     actions.append(models);
+    if (project.template_available) {
+      const template = node("button", "Save as template");
+      template.type = "button";
+      template.addEventListener("click", () => {
+        const form = saveTemplateDialog.querySelector("form");
+        form.reset();
+        form.elements.project.value = project.id;
+        form.querySelector(".form-status").textContent = "";
+        saveTemplateDialog.showModal();
+      });
+      actions.append(template);
+    }
     if (project.checkout_missing) {
       const restore = node("button", "Restore checkout");
       restore.type = "button";
@@ -838,6 +906,31 @@ function renderProject(project, open) {
     details.append(node("p", `${retry.reason}${retry.retry_at ? ` · Next retry ${date(retry.retry_at * 1000)}` : " · Retries exhausted"}`, "meta"));
   }
   if (checkpoint?.started_at) details.append(node("p", `Worker started ${date(checkpoint.started_at)}`, "meta"));
+  if (Number.isFinite(checkpoint?.last_progress)) {
+    details.append(node("p", `Last worker progress ${date(checkpoint.last_progress * 1000)}`, "meta"));
+  }
+  if (project.saved_edits?.length) {
+    const saved = node("div", null, "controls");
+    for (const draft of project.saved_edits) {
+      const button = node("button", `Download saved edits for ${draft.task}`);
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        try {
+          const response = await request("/api/saved-edits", {project:project.id, task:draft.task});
+          const url = URL.createObjectURL(await response.blob());
+          const link = node("a");
+          link.href = url;
+          link.download = `autodev-${draft.task}-saved-edits.zip`;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (error) {
+          controlStatus.textContent = error.message;
+        }
+      });
+      saved.append(button);
+    }
+    details.append(node("h3", "Saved local edits"), saved);
+  }
   if (Number.isFinite(checkpoint?.worker_seconds)) {
     details.append(node("p", `Recorded worker time: ${Math.round(checkpoint.worker_seconds)} seconds`, "meta"));
   }

@@ -20,9 +20,10 @@ from .canvas import conversation_status
 from .desktop import WindowsDesktop
 from .github import GitHubReader, IssueReceiptReader, _repository, _safe_path
 from .handover import HandoverService
-from .model_failover import atomic_write_json, read_json
+from .model_failover import atomic_write_json, moment, read_json
 from .opencode_models import OpenCodeModels, model_preferences, model_preferences_file, validate_ranking
 from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
+from .project_templates import ProjectTemplates, project_model_defaults
 from .resources import resource_policy
 from .routing import (
     CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, chatgpt_project_identity, conversation_identity,
@@ -30,6 +31,7 @@ from .routing import (
 )
 from .standing import StandingPlan, plan_preview
 from .supervisor_briefing import startup_prompt
+from .worker import PROGRESS_FILE, SAVED_EDITS, SAVED_EDITS_LIMIT
 
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -56,6 +58,12 @@ def _latest_worker(root: Path, project_id: str) -> dict | None:
         return None
     updated, task, data = max(checkpoints, key=lambda entry: entry[:2])
     heartbeat_stale = data.get("status") in {"starting", "running"} and (datetime.now(UTC) - updated).total_seconds() > 20
+    progress = read_json(root / "workers" / project_id / task / PROGRESS_FILE, {})
+    pid = (data.get("worker_process") or {}).get("pid")
+    last_progress = (moment(progress.get("observed_at")) if isinstance(progress, dict) and pid
+                     and progress.get("pid") == pid else None)
+    progress_stalled = (data.get("status") == "running" and not heartbeat_stale and last_progress is not None
+                        and datetime.now(UTC).timestamp() - last_progress >= 120)
     retry_path = root / "workers" / project_id / task / "publication_retry.json"
     try:
         publication_retry = json.loads(retry_path.read_text(encoding="utf-8"))
@@ -69,7 +77,20 @@ def _latest_worker(root: Path, project_id: str) -> dict | None:
             "reason": data.get("reason"), "retry_at": data.get("retry_at"), "updated_at": updated.isoformat(),
             "started_at": data.get("started_at"), "worker_seconds": data.get("worker_seconds"),
             "model_failures": data.get("model_failures", []), "heartbeat_stale": heartbeat_stale,
+            "last_progress": last_progress, "progress_stalled": progress_stalled,
             "publication_retry": publication_retry, "publication_phase": publication_phase}
+
+
+def _saved_edits(root: Path, project_id: str) -> list[dict]:
+    saved = []
+    for path in (root / "workers" / project_id).glob(f"*/{SAVED_EDITS}"):
+        try:
+            if (TASK.fullmatch(path.parent.name) and path.resolve() == path
+                    and path.is_file() and path.stat().st_size <= SAVED_EDITS_LIMIT + 1024 * 1024):
+                saved.append({"task": path.parent.name, "saved_at": path.stat().st_mtime})
+        except (OSError, RuntimeError):
+            continue
+    return sorted(saved, key=lambda row: (row["saved_at"], row["task"]), reverse=True)[:10]
 
 
 def _read_reviews(database: Path, *, manual_backups: bool = True) -> dict:
@@ -183,11 +204,13 @@ def snapshot(config: Path, *, include_canvas: bool = True, phone_settings_data: 
             "repository": actual["repository"] if actual else project["repository"],
             "branch": project["branch"], "conversation_url": conversation,
             "registered": actual is not None,
+            "template_available": bool(project.get("opencode")),
             "brief_before_start": project.get("brief_before_start") is True,
             "chatgpt_project_url": f"https://chatgpt.com{chat_project}/project" if chat_project else None,
             "supervisor": actual,
             "dispatch": dispatch,
             "worker": _latest_worker(root, key), "canvas": canvas,
+            "saved_edits": _saved_edits(root, key),
             "plan": [entry["task_id"] for entry in project.get("approved_readonly_plan", [])],
             "evidence_root": project.get("evidence_root", "exchange"),
             "checkout_missing": bool(project.get("checkout")) and not (config.parent / project["checkout"]).exists(),
@@ -269,7 +292,8 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                      "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources",
                      "/api/model-options", "/api/model-preferences", "/api/chatgpt-project", "/api/backup-chats",
                      "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat",
-                     "/api/diagnostics", "/api/support/send", "/api/supervisor/start", "/api/plan-preview"}
+                     "/api/diagnostics", "/api/support/send", "/api/supervisor/start", "/api/plan-preview", "/api/saved-edits",
+                     "/api/project-templates"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -322,6 +346,23 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= limit:
                     raise ValueError("Invalid request")
                 body = json.loads(self.rfile.read(length))
+                if self.path == "/api/saved-edits":
+                    if not isinstance(body, dict) or any(not isinstance(body.get(name), str) or not TASK.fullmatch(
+                            body[name]) for name in ("project", "task")):
+                        raise ValueError("Choose a saved draft from a registered project.")
+                    settings = json.loads(config.read_bytes())
+                    root = (config.parent / settings["state"]).resolve()
+                    if not any(project["id"] == body["project"] for project in settings["projects"]):
+                        raise ValueError("Project is not configured.")
+                    target = root / "workers" / body["project"] / body["task"] / SAVED_EDITS
+                    if target.resolve() != target or not target.is_file():
+                        raise ValueError("Saved edits could not be found.")
+                    with target.open("rb") as stream:
+                        payload = stream.read(SAVED_EDITS_LIMIT + 1024 * 1024 + 1)
+                    if len(payload) > SAVED_EDITS_LIMIT + 1024 * 1024:
+                        raise ValueError("Saved edits exceed the download limit.")
+                    self._send(200, "application/zip", payload)
+                    return
                 if self.path in local_actions:
                     result = self._local_action(body)
                     self._send(200, "application/json", json.dumps(result).encode())
@@ -371,6 +412,21 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 return {"report": report, "signature": signature}
             settings = json.loads(config.read_text(encoding="utf-8-sig"))
             root = (config.parent / settings["state"]).resolve()
+            if self.path == "/api/project-templates":
+                if not isinstance(body, dict):
+                    raise ValueError("Choose a project template action.")
+                templates = ProjectTemplates(config.parent)
+                operation = body.get("operation")
+                if operation == "list":
+                    return {"templates": templates.list()}
+                if operation == "load":
+                    return templates.load(body["template"])
+                if operation == "save":
+                    source = next((row for row in settings["projects"] if row["id"] == body.get("project")), None)
+                    if source is None or not source.get("opencode"):
+                        raise ValueError("Choose a project with a configured worker to save as a template.")
+                    return templates.save(body.get("name"), source, root)
+                raise ValueError("Choose a project template action.")
             if self.path == "/api/support/send":
                 if not isinstance(body, dict):
                     raise ValueError("Enter a support chat and prepare a diagnostic report.")
@@ -440,10 +496,11 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 opencode = project["opencode"]
                 provider = opencode["provider"]
                 tasks = [entry["task_id"] for entry in project.get("approved_readonly_plan", [])]
+                defaults = project.get("initial_model_preferences")
                 if self.path == "/api/model-options":
                     pool = OpenCodeModels(root / "model-health", provider, opencode["credential_profile"],
                                           opencode["settings"])
-                    return {**pool.catalog(), **model_preferences(root, key), "tasks": tasks}
+                    return {**pool.catalog(), **model_preferences(root, key, defaults=defaults), "tasks": tasks}
                 rankings = body["rankings"]
                 enabled = body["ollama_fallback"]
                 if type(enabled) is not bool or not isinstance(rankings, dict) or any(
@@ -453,7 +510,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 target = model_preferences_file(root, key)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with desktop_lock(target.with_suffix(".lock")):
-                    stored = model_preferences(root, key)
+                    stored = model_preferences(root, key, defaults=defaults)
                     stored["ollama_fallback"] = enabled
                     for task, models in updates.items():
                         if models:
@@ -536,6 +593,9 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     if not isinstance(body["memory"], dict):
                         raise ValueError("Project memory must be a JSON object.")
                     project["project_memory"] = body["memory"]
+                if body.get("template"):
+                    template = ProjectTemplates(config.parent).load(body["template"])
+                    project["initial_model_preferences"] = project_model_defaults(template, project)
                 with desktop_lock(config.with_suffix(".setup.lock")):
                     settings = json.loads(config.read_text(encoding="utf-8-sig"))
                     if any(p["id"] == key or p["conversation_url"] == body["conversation_url"]

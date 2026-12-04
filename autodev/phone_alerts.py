@@ -335,6 +335,10 @@ def needed_alerts(snapshot: dict, now: datetime):
                   and worker.get("retry_at") is None):
                 yield (f"{key}:{worker['task']}:worker",
                        "An AutoDev worker needs attention. Open Details to see what stopped it.")
+            elif (worker.get("progress_stalled") and (not review or review["state"] == "reviewed")
+                  and dispatch_state in {None, "running"}):
+                yield (f"{key}:{worker['task']}:stalled",
+                       "An AutoDev worker is still running but has shown no new progress. Check the dashboard.")
 
 
 def watch(data: Path, current_status, stop, *, settings_data: Path | None = None) -> None:

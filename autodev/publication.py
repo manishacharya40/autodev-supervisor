@@ -1,6 +1,7 @@
 """Publish approved checkout changes and immutable evidence to a development branch."""
 
 import hashlib
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,10 @@ from urllib.parse import quote
 from .github import MAX_FILE, TRANSIENT_NETWORK, Evidence, GitHubReader, TransientGitHubError, _repository, _safe_path
 from .model_failover import atomic_write_json, utc_now
 from .routing import COMMIT, TASK, Review, ReviewRouter
-from .worker import IncompleteTaskEvidence, MAX_ANSWER_BYTES, WORKER_ANSWER, WorkerTask, _git, _origin_repository
+from .worker import (
+    IncompleteTaskEvidence, MAX_ANSWER_BYTES, WORKER_ANSWER, WorkerTask, _git, _origin_repository,
+    save_approved_edits,
+)
 
 
 def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
@@ -47,6 +51,7 @@ def publish_readonly(task: WorkerTask, folder: Path, evidence_root: str,
             if (_safe_path(path) != path or ".git" in path.casefold().split("/")
                     or path == root or path.startswith(root + "/")):
                 raise ValueError("Code publication cannot modify Git metadata or reserved evidence")
+        save_approved_edits(replace(task, checkpoint_paths=approved_paths), folder, baseline)
     current = _git(task.checkout, "rev-parse", "HEAD")
     answer = None
     answer_digest = None

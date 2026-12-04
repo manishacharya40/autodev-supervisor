@@ -1,7 +1,7 @@
 """Bounded OpenCode worker execution in explicitly configured pilot checkouts."""
 
 from collections.abc import Callable
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import hashlib
@@ -12,9 +12,11 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+from tempfile import NamedTemporaryFile
 import time
 from typing import Iterable
 from urllib.parse import urlsplit
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from . import model_failover as upstream
 from . import ollama_models as ollama
@@ -32,6 +34,72 @@ FREE_LIMIT_RECORD = re.compile(
 WORKER_ANSWER = "worker_answer.txt"
 MAX_ANSWER_BYTES = 16384
 MAX_ANSWER_LOG_BYTES = 4 * 1024 * 1024
+PROGRESS_FILE = "worker-progress.json"
+SAVED_EDITS = "saved-edits.zip"
+SAVED_EDITS_LIMIT = 24 * 1024 * 1024
+
+
+class WorkerProgress:
+    """Recognize new text and successful tool activity in one OpenCode attempt."""
+
+    def __init__(self, folder: Path, pid: int, offset: int) -> None:
+        self.path = folder / PROGRESS_FILE
+        self.pid = pid
+        self.offset = offset
+        self.tail = b""
+        self.discarding = False
+        self.recent = deque(maxlen=128)
+        self.record()
+
+    def record(self) -> None:
+        try:
+            upstream.atomic_write_json(self.path, {"pid": self.pid, "observed_at": upstream.utc_now()})
+        except OSError:
+            # A monitoring write must never stop the worker.
+            pass
+
+    def poll(self, stream) -> None:
+        stream.seek(self.offset)
+        chunk = stream.read(256 * 1024)
+        self.offset += len(chunk)
+        if self.discarding:
+            _, newline, chunk = chunk.partition(b"\n")
+            if not newline:
+                return
+            self.discarding = False
+        *lines, self.tail = (self.tail + chunk).split(b"\n")
+        if len(self.tail) > 65536:
+            self.tail = b""
+            self.discarding = True
+        progress = False
+        for line in lines:
+            if len(line) > 65536:
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            part = event.get("part") if isinstance(event, dict) else None
+            if not isinstance(part, dict):
+                continue
+            state = part.get("state")
+            if (event.get("type") == "text" and isinstance(part.get("text"), str)
+                    and part["text"].strip()):
+                material = ("text", part["text"].strip())
+            elif (event.get("type") == "tool_use" and isinstance(state, dict) and state.get("status") == "completed"
+                  and isinstance(part.get("tool"), str)):
+                material = (part["tool"], state.get("input"))
+            else:
+                continue
+            try:
+                digest = hashlib.sha256(json.dumps(material, sort_keys=True).encode("ascii")).digest()
+            except (ValueError, RecursionError):
+                continue
+            if digest not in self.recent:
+                self.recent.append(digest)
+                progress = True
+        if progress:
+            self.record()
 
 
 def _final_answer(payload: bytes) -> str | None:
@@ -170,6 +238,7 @@ class WorkerTask:
     required_source_paths: tuple[str, ...] = ()
     repair_paths: tuple[str, ...] = ()
     carry_from: str | None = None
+    checkpoint_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -279,6 +348,58 @@ def _draft_snapshot(task: WorkerTask, baseline: str) -> dict:
         if ignored.returncode != 1:
             raise ValueError("Cannot carry a draft with ignored approved files")
     return {"baseline": baseline, "paths": list(task.repair_paths), "files": files}
+
+
+def save_approved_edits(task: WorkerTask, folder: Path, baseline: str) -> None:
+    """Keep the last verified draft outside the checkout as a recovery zip."""
+    if not task.checkpoint_paths:
+        return
+    target = folder / SAVED_EDITS
+    temp = None
+    try:
+        scoped = replace(task, repair_paths=task.checkpoint_paths)
+        snapshot = _draft_snapshot(scoped, baseline)
+        if not snapshot["files"]:
+            return
+        if target.is_file():
+            try:
+                with ZipFile(target) as prior:
+                    manifest = json.loads(prior.read("manifest.json"))
+                    if isinstance(manifest, dict) and manifest.get("snapshot") == snapshot:
+                        return
+            except (OSError, BadZipFile, KeyError, ValueError):
+                pass
+        with NamedTemporaryFile(dir=folder, delete=False) as stream:
+            temp = Path(stream.name)
+            with ZipFile(stream, "w", ZIP_DEFLATED) as bundle:
+                size = 0
+                for name, record in snapshot["files"].items():
+                    if record is None:
+                        continue
+                    with (task.checkout / name).open("rb") as edited:
+                        data = edited.read(MAX_FILE + 1)
+                    size += len(data)
+                    if (size > SAVED_EDITS_LIMIT or len(data) > MAX_FILE
+                            or hashlib.sha256(data).hexdigest() != record["sha256"]):
+                        raise ValueError("Draft exceeds the checkpoint limit or changed while saving")
+                    bundle.writestr("files/" + name, data)
+                bundle.writestr("manifest.json", json.dumps({
+                    "project": task.project_id, "task": task.task_id, "saved_at": upstream.utc_now(), "snapshot": snapshot,
+                }, indent=2))
+            if _draft_snapshot(scoped, baseline) != snapshot:
+                raise ValueError("Draft changed while saving")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        # Keep the latest verified copy and leave publication/reconciliation to the normal path.
+        pass
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class WorkerRunner:
@@ -552,9 +673,10 @@ class WorkerRunner:
                 return WorkerResult(task, "blocked", None, "project_not_running")
             save("starting", model_id)
             run_started = None
+            next_checkpoint = time.monotonic() + 30
 
             def mark_running(pid):
-                nonlocal started_at, run_started, owned, worker_deadline_at
+                nonlocal started_at, run_started, owned, worker_deadline_at, next_checkpoint
                 started_at = started_at or upstream.utc_now()
                 first_heartbeat = run_started is None
                 if run_started is None:
@@ -563,6 +685,9 @@ class WorkerRunner:
                     _, fingerprint = process_identity(pid)
                     owned = {"pid": pid, "identity": fingerprint}
                 save("running", model_id)
+                if task.checkpoint_paths and time.monotonic() >= next_checkpoint:
+                    save_approved_edits(task, folder, head)
+                    next_checkpoint = time.monotonic() + 30
                 if first_heartbeat and self.on_worker_start:
                     self.on_worker_start(task, model_id)
 
@@ -570,6 +695,7 @@ class WorkerRunner:
                 nonlocal elapsed
                 if run_started is not None:
                     elapsed += time.monotonic() - run_started
+                    save_approved_edits(task, folder, head)
 
             try:
                 exit_code, failure = self._run(task, models, path, folder, model_id,
@@ -735,9 +861,9 @@ class WorkerRunner:
             command[1:1] = ["--print-logs", "--log-level", "INFO"]
         if resumed:
             command[-1] += "\nContinue from the existing worktree. Preserve partial changes and avoid repeating completed work."
-        stderr_path = folder / "stderr.log"
-        with ((folder / "stdout.log").open("a+b") as stdout, stderr_path.open("a+b") as stderr,
-              stderr_path.open("rb") as diagnostic):
+        stdout_path, stderr_path = folder / "stdout.log", folder / "stderr.log"
+        with (stdout_path.open("a+b") as stdout, stderr_path.open("a+b") as stderr,
+              stderr_path.open("rb") as diagnostic, stdout_path.open("rb") as progress_stream):
             offsets = (stdout.tell(), stderr.tell())
             diagnostic.seek(offsets[1])
             diagnostic_tail = b""
@@ -771,6 +897,7 @@ class WorkerRunner:
                             process.wait()
 
                 try:
+                    progress = WorkerProgress(folder, process.pid, offsets[0])
                     on_start(process.pid)
                     next_heartbeat = time.monotonic() + 5
                     while process.poll() is None:
@@ -786,6 +913,10 @@ class WorkerRunner:
                         if remaining <= 0:
                             raise subprocess.TimeoutExpired(command, self.timeout)
                         if now >= next_heartbeat:
+                            try:
+                                progress.poll(progress_stream)
+                            except OSError:
+                                pass
                             on_start(process.pid)
                             next_heartbeat = now + 5
                         try:

@@ -112,7 +112,8 @@ class Verification:
                         self.update("chatgpt", "unavailable", "No verified worker evidence was available.")
         if not self.stop.is_set():
             try:
-                self.check_ollama(config.get("settings", {}), model_preferences(live_state, project["id"]))
+                self.check_ollama(config.get("settings", {}), model_preferences(
+                    live_state, project["id"], defaults=project.get("initial_model_preferences")))
             except EXPECTED_ERRORS as exc:
                 self.update("ollama", "failed", safe_message(exc))
             self.finish()

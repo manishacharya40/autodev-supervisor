@@ -540,11 +540,11 @@ class Pilot:
             raise ValueError("Carrying edits requires approved code correction")
         task = WorkerTask(key, job["task_id"], self.checkouts[key], project["repository"],
                           project["branch"], job["objective"], tuple(job.get("acceptance_criteria", [])),
-                          tuple(required), repair_paths, carry_from)
+                          tuple(required), repair_paths, carry_from, paths)
         include_answer = (publish_evidence and project.get("publish_worker_answer") is True
                           and job.get("publish_worker_answer") is True)
         require_report = job.get("require_worker_report") is True
-        preferences = model_preferences(self.root, key)
+        preferences = model_preferences(self.root, key, defaults=project.get("initial_model_preferences"))
         model_settings = dict(config["settings"])
         rankings = preferences["rankings"]
         ranking = rankings.get(job.get("model_task_id", job["task_id"]), rankings.get(""))

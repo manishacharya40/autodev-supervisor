@@ -101,6 +101,9 @@
       <form id="project-form" class="setup-form">
         <h2>Add a project</h2>
         <p class="meta">The project stays on hold until you start it with a supervisor briefing.</p>
+        <label id="template-picker-row" hidden>Project template
+          <select name="template"><option value="">No template</option></select>
+        </label>
         <label>Name<input name="name" required></label>
         <label>Project ID<input name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"></label>
         <label>Local checkout folder<input name="checkout" required></label>
@@ -131,6 +134,19 @@
         <label>Code publication policy JSON<textarea name="code_policy" rows="3" placeholder="Optional exact paths and approved checks"></textarea></label>
         <p class="form-status" role="status"></p>
         <div class="controls"><button type="submit">Save project</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="save-template-dialog" aria-labelledby="save-template-title">
+      <form class="setup-form">
+        <h2 id="save-template-title">Save project template</h2>
+        <input type="hidden" name="project">
+        <label>Template name<input name="name" maxlength="80" required></label>
+        <p class="meta">Save the plan, test commands, approval rules, and model preferences. New projects use their own repository and chats.</p>
+        <p class="form-status" role="status"></p>
+        <div class="controls">
+          <button type="submit">Save template</button>
+          <button type="button" data-close>Cancel</button>
+        </div>
       </form>
     </dialog>
     <dialog id="handover-notice" role="alertdialog" aria-labelledby="handover-notice-title" aria-describedby="handover-notice-message">

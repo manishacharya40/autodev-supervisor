@@ -20,6 +20,10 @@ prerequisites. The installation requires no new model subscription.
 The eight-hour endurance run is a release acceptance test. Moving to a new
 laptop uses the automatic installation checks.
 
+The installer offers **Start AutoDev when I sign in**. It opens the dashboard
+after Windows sign-in and uses the saved review and worker state. Projects
+you paused or stopped keep that setting.
+
 The default installation is under `%LOCALAPPDATA%\AutoDevSupervisor`.
 Application versions live in `versions` and state lives separately in
 `data`. Before opening project data for a newly selected release, the launcher
@@ -82,6 +86,11 @@ Use **Preview plan** to see each task's file scope, test commands, criteria,
 and pass or rejection path. The preview flags unapproved edits, missing
 code checks, and tasks that the plan never reaches. The project card displays
 automatic waits and the next retry time when AutoDev has scheduled one.
+
+Use **Save as template** on a configured project, then select the template
+under **Add project**. Review the copied plan and rules and supply the new
+repository, checkout, chat and receipt settings. The template keeps the worker
+model preferences with the plan.
 
 The approved plan is optional. The first entry starts the plan and each
 verified receipt selects the next configured entry. A rejection can route to
@@ -146,6 +155,17 @@ Set worker limits in **Resources**. Each project has independent state.
 The supervisor checks memory and storage floors at worker admission and
 keeps ChatGPT desktop submissions serialized while receipt polling continues
 independently.
+
+The worker activity clock advances on new OpenCode text or successful tool
+activity. If a running worker's heartbeat is still current and no new
+activity is observed for two minutes, AutoDev surfaces the stall and can
+notify you. Expected waits and paused projects use their own status.
+
+Open **Details → Saved local edits** to download a recovery ZIP for a code
+task. AutoDev checks for an approved draft during the run and before
+publishing. The ZIP stores changed approved files and a manifest recording
+the baseline and deletions. Compare the saved copy with the checkout before
+restoring files.
 
 Each project's details show worker and scheduler activity alongside review
 receipts. The history identifies when a worker actually started, why work

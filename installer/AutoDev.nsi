@@ -1,4 +1,5 @@
 Unicode true
+!include "Sections.nsh"
 Name "AutoDev Supervisor"
 !ifndef RELEASE
 !define RELEASE "development"
@@ -12,11 +13,13 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 Page directory
+Page components
 Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 
 Section "AutoDev Supervisor"
+  SectionIn RO
   SetShellVarContext current
   SetOutPath "$INSTDIR\versions\${RELEASE}\autodev"
   SetOverwrite off
@@ -82,9 +85,32 @@ shortcuts:
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AutoDevSupervisor" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd
 
+Section "Start AutoDev when I sign in" SEC_AUTOSTART
+  SetShellVarContext current
+  CreateShortcut "$SMSTARTUP\AutoDev Supervisor.lnk" "$INSTDIR\AutoDev-Start.cmd" "--sign-in"
+SectionEnd
+
+Function .onInit
+  SetShellVarContext current
+  IfFileExists "$INSTDIR\current.txt" 0 done
+  IfFileExists "$SMSTARTUP\AutoDev Supervisor.lnk" done
+  SectionSetFlags ${SEC_AUTOSTART} 0
+done:
+FunctionEnd
+
+Function .onInstSuccess
+  SectionGetFlags ${SEC_AUTOSTART} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  IntCmp $0 0 remove done done
+remove:
+  Delete "$SMSTARTUP\AutoDev Supervisor.lnk"
+done:
+FunctionEnd
+
 Section "Uninstall"
   SetShellVarContext current
   Delete "$DESKTOP\AutoDev Supervisor.lnk"
+  Delete "$SMSTARTUP\AutoDev Supervisor.lnk"
   Delete "$SMPROGRAMS\AutoDev Supervisor\*.lnk"
   RMDir "$SMPROGRAMS\AutoDev Supervisor"
   RMDir /r "$INSTDIR\versions"
