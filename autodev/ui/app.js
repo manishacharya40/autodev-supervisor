@@ -29,6 +29,9 @@ const supportForm = document.querySelector("#support-form");
 const sendSupport = supportForm.querySelector("button[type=submit]");
 const copyDiagnostics = document.querySelector("#copy-diagnostics");
 const saveDiagnostics = document.querySelector("#save-diagnostics");
+const planPreviewDialog = document.querySelector("#plan-preview-dialog");
+const planPreviewTasks = document.querySelector("#plan-preview-tasks");
+const planPreviewStatus = document.querySelector("#plan-preview-status");
 let openDiagnostic = null;
 let latestServiceIssue = null;
 
@@ -61,6 +64,15 @@ const dispatchActions = {
   no_approved_correction: "There is no authorized correction for this outcome.",
   no_scoped_correction: "The supervisor did not provide a corrective objective.",
   plan_complete: "The approved standing plan has finished."
+};
+const automaticWaits = {
+  provider_wait: "Waiting for an eligible worker model",
+  publication_wait: "Waiting to retry GitHub publication",
+  worker_recovery_wait: "Waiting for the previous worker to exit",
+  database_retry: "Waiting to retry the local database",
+  scheduler_retry: "Waiting to restart the scheduler",
+  worker_capacity_wait: "Waiting for a worker slot",
+  fixture_waiting_for_arrival: "Waiting for the next scheduled task"
 };
 function node(tag, value, style) {
   const item = document.createElement(tag);
@@ -464,6 +476,62 @@ function showHandoverNotice(notice) {
   shownHandoverNotices.add(notice.key);
 }
 
+function waitingStatus(project) {
+  if (project.supervisor?.mode !== "running" || project.recovery) return null;
+  const review = project.supervisor.review;
+  if (review?.state === "blocked" && review.send_attempts < 4 && review.send_after > 0) {
+    return {reason:"ChatGPT is not ready for the review yet", retryAt:review.send_after};
+  }
+  if (["submitted", "uncertain"].includes(review?.state)) {
+    return {reason:"Checking GitHub for the review receipt"};
+  }
+  const dispatch = project.dispatch;
+  const checkpoint = project.worker;
+  const reason = automaticWaits[dispatch?.state];
+  if (reason) {
+    const retryAt = dispatch.retry_at ?? (dispatch.task === checkpoint?.task ? checkpoint.retry_at : null);
+    return {reason, retryAt};
+  }
+  return null;
+}
+
+async function openPlanPreview(project) {
+  planPreviewTasks.replaceChildren();
+  planPreviewStatus.textContent = "Loading approved tasks…";
+  planPreviewDialog.showModal();
+  const requestId = Symbol();
+  planPreviewDialog.requestId = requestId;
+  try {
+    const response = await request("/api/plan-preview", {project:project.id});
+    const {tasks} = await response.json();
+    if (planPreviewDialog.requestId !== requestId) return;
+    planPreviewStatus.textContent = tasks.length ? "" : "This project has no standing plan.";
+    for (const task of tasks) {
+      const item = node("li");
+      item.append(node("h3", task.id), node("p", task.objective));
+      item.append(...task.warnings.map(warning => node("p", warning, "badge wait")));
+      item.append(node("p", task.paths.length ? `Requested file edits · ${task.paths.join(", ")}` : "Read-only task."));
+      for (const check of task.checks) item.append(node("pre", JSON.stringify(check)));
+      if (task.criteria.length) {
+        const criteria = node("ul");
+        criteria.append(...task.criteria.map(value => node("li", value)));
+        item.append(node("p", "Acceptance criteria"), criteria);
+      }
+      item.append(
+        node("p", task.on_pass ? `After a pass, continue to ${task.on_pass}.` : "After a pass, finish the plan."),
+        node("p", task.on_reject ? `After a rejection, continue to ${task.on_reject}.`
+          : task.dynamic_corrections ? "After a rejection, AutoDev can try a scoped correction."
+            : "After a rejection, the task needs an owner decision.")
+      );
+      planPreviewTasks.append(item);
+    }
+  } catch (error) {
+    if (planPreviewDialog.requestId === requestId) planPreviewStatus.textContent = error.message;
+  }
+}
+
+document.querySelector("#close-plan-preview").addEventListener("click", () => planPreviewDialog.close());
+
 async function startSupervisor(project, deliveryCheck) {
   if (startingBriefings.has(project.id)) return;
   startingBriefings.add(project.id);
@@ -489,6 +557,20 @@ function renderProject(project, open) {
   const item = node("article", null, "project");
   const info = node("div");
   info.append(node("h2", project.name), node("p", `${project.repository} · ${project.branch}`, "meta"));
+  const waiting = waitingStatus(project);
+  if (waiting) {
+    const timing = Number.isFinite(waiting.retryAt)
+      ? (waiting.retryAt * 1000 > Date.now() ? `Waiting until ${date(waiting.retryAt * 1000)}` : "Retry due now")
+      : "Waiting automatically";
+    info.append(badge([timing, "wait"]), node("p", waiting.reason, "meta"));
+  }
+  if (project.dispatch?.state === "plan_complete") {
+    const summary = project.dispatch.completion;
+    info.append(badge(["Plan complete", "good"]));
+    if (summary) {
+      info.append(node("p", `Direct passes ${summary.passed} · Correction approvals ${summary.corrections_passed} · Reviews pending ${summary.pending_reviews}`, "meta"));
+    }
+  }
   if (project.recovery) {
     const controls = node("div", null, "controls");
     const help = node("button", "What happened?");
@@ -532,7 +614,11 @@ function renderProject(project, open) {
   if (notice) {
     supervisor.append(node("p", notice.message, "meta"));
   } else if (pool) {
-    supervisor.append(node("p", `${pool.available.length} backup chats ready`, "meta"));
+    const left = pool.available.length;
+    supervisor.append(node("p", left === 1 ? "1 backup chat ready" : `${left} backup chats ready`, "meta"));
+    if (left === 1 && state.mode === "running" && project.dispatch?.state !== "plan_complete") {
+      supervisor.append(badge(["Only one backup left", "wait"]));
+    }
   }
 
   const worker = node("div");
@@ -603,6 +689,12 @@ function renderProject(project, open) {
       }
     });
     actions.append(handoverButton);
+    if (project.plan.length) {
+      const preview = node("button", "Preview plan");
+      preview.type = "button";
+      preview.addEventListener("click", () => openPlanPreview(project));
+      actions.append(preview);
+    }
     if (notice) {
       const instructions = node("button", "Handover instructions");
       instructions.type = "button";

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from autodev.pilot import Pilot
 from autodev.routing import Delivery, Receipt, ReviewRouter
 from autodev.sandbox import sandbox_conversation
-from autodev.standing import StandingPlan
+from autodev.standing import StandingPlan, plan_preview
 from autodev.worker import WorkerResult
 
 
@@ -49,6 +49,30 @@ class StandingPlanTests(unittest.TestCase):
         self.review("first", "correct", "withhold")
         self.assertEqual(self.plan.next_task(self.router, "first"), (None, "review_withheld"))
         self.assertEqual(self.plan.next_task(self.router, "other")[0]["task_id"], "first")
+
+    def test_completion_counts_corrections_separately_from_direct_passes(self):
+        self.review("first", "first", "reject")
+        self.review("first", "correct", "pass")
+        self.review("first", "second", "pass")
+        self.review("first", "manual-review", "pass")
+        self.assertEqual(self.plan.next_task(self.router, "first"), (None, "plan_complete"))
+        self.assertEqual(self.plan.completion_summary(self.router, "first"), {
+            "passed": 1, "corrections_passed": 1, "rejected_reviews": 1, "pending_reviews": 0,
+        })
+
+    def test_plan_preview_flags_unreachable_tasks_and_missing_code_approval(self):
+        preview = plan_preview({"approved_readonly_plan": [
+            {"task_id": "first", "objective": "Edit README", "publish_paths": ["README.md"],
+             "on_reject": "correct"},
+            {"task_id": "correct", "objective": "Inspect README", "acceptance_criteria": ["Report the heading."]},
+            {"task_id": "unreachable", "objective": "Inspect license"},
+        ]})
+        self.assertEqual(preview[0]["paths"], ["README.md"])
+        self.assertEqual(preview[0]["on_reject"], "correct")
+        self.assertIn("This code task has no approved test command.", preview[0]["warnings"])
+        self.assertIn("The project has not approved all of these file edits.", preview[0]["warnings"])
+        self.assertEqual(preview[1]["warnings"], [])
+        self.assertIn("No transition from the first task reaches this task.", preview[2]["warnings"])
 
     def test_plan_binding_rejects_changed_objectives_and_cycles(self):
         self.router.register_standing_plan("first", self.plan.digest)
@@ -176,6 +200,9 @@ class StandingPlanTests(unittest.TestCase):
         self.assertTrue(tasks[1].startswith("correction-"))
         self.assertEqual((tasks[0], tasks[-1]), ("TASK-1", "TASK-2"))
         self.assertEqual(pilot.desktop.submit.call_count, 3)
+        completion = json.loads((pilot.root / "dispatch" / f"{key}.json").read_bytes())["completion"]
+        self.assertEqual(completion, {"passed": 1, "corrections_passed": 1,
+                                      "rejected_reviews": 1, "pending_reviews": 0})
 
     def test_combined_scheduler_keeps_other_projects_moving_after_withhold(self):
         root = self.database.parent

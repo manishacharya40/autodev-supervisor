@@ -6,6 +6,11 @@ import json
 from .routing import ProjectMode, ReviewRouter, TASK
 
 
+def _correction_id(project: str, task: str, attempt: int) -> str:
+    digest = hashlib.sha256(f"{project}:{task}:{attempt}".encode()).hexdigest()[:24]
+    return f"correction-{digest}"
+
+
 class StandingPlan:
     def __init__(self, entries: list[dict], *, dynamic_corrections: bool = False,
                  code_corrections: bool = False) -> None:
@@ -40,6 +45,24 @@ class StandingPlan:
                     raise ValueError("Plan transitions must point to later approved tasks")
         self.digest = hashlib.sha256(json.dumps(entries, sort_keys=True).encode("utf-8")).hexdigest()
 
+    def completion_summary(self, router: ReviewRouter, project: str) -> dict:
+        _, _, reviews = router.dispatch_snapshot(project)
+        verdicts = {task: row["verdict"] for task, row in reviews.items()}
+        planned = set(self.entries)
+        corrections = set()
+        for task, entry in self.entries.items():
+            if verdicts.get(task) != "reject":
+                continue
+            dynamic = self.code_corrections if entry.get("publish_paths") else self.dynamic_corrections
+            if entry.get("on_reject"):
+                corrections.add(entry["on_reject"])
+            elif dynamic:
+                corrections.update(_correction_id(project, task, attempt) for attempt in (1, 2))
+        accepted = {task for task in planned | corrections if verdicts.get(task) == "pass"}
+        return {"passed": len(accepted - corrections), "corrections_passed": len(accepted & corrections),
+                "rejected_reviews": sum(verdicts.get(task) == "reject" for task in planned | corrections),
+                "pending_reviews": sum(row["state"] != "reviewed" for row in reviews.values())}
+
     def next_task(self, router: ReviewRouter, project: str) -> tuple[dict | None, str]:
         mode, handover, reviews = router.dispatch_snapshot(project)
         if mode != ProjectMode.RUNNING or handover:
@@ -66,8 +89,7 @@ class StandingPlan:
                 for attempt in (1, 2):
                     if not review["correction"]:
                         return None, "no_scoped_correction"
-                    digest = hashlib.sha256(f"{project}:{current}:{attempt}".encode()).hexdigest()[:24]
-                    correction_id = f"correction-{digest}"
+                    correction_id = _correction_id(project, current, attempt)
                     review = reviews.get(correction_id) or review
                     if correction_id not in reviews:
                         scope = "Read-only correction."
@@ -105,3 +127,32 @@ class StandingPlan:
             ) else None
             current = next_id
         return None, "plan_complete"
+
+
+def plan_preview(project: dict) -> list[dict]:
+    checks = project.get("approved_checks") or []
+    approved_paths = set(project.get("approved_code_paths", []))
+    preview = []
+    entries = project.get("approved_readonly_plan") or []
+    reachable = {entries[0]["task_id"]} if entries else set()
+    for task in entries:
+        paths = task.get("publish_paths") or []
+        dynamic = project.get("allow_dynamic_code_corrections" if paths else
+                              "allow_dynamic_readonly_corrections") is True
+        warnings = []
+        if task["task_id"] in reachable:
+            reachable.update(task[field] for field in ("on_pass", "on_reject") if task.get(field))
+        else:
+            warnings.append("No transition from the first task reaches this task.")
+        if paths and (project.get("publish_changes") is not True or not set(paths).issubset(approved_paths)):
+            warnings.append("The project has not approved all of these file edits.")
+        if paths and not checks:
+            warnings.append("This code task has no approved test command.")
+        if not task.get("acceptance_criteria"):
+            warnings.append("This task has no stated acceptance criteria.")
+        preview.append({
+            "id": task["task_id"], "objective": task["objective"], "paths": paths, "checks": checks if paths else [],
+            "criteria": task.get("acceptance_criteria", []), "on_pass": task.get("on_pass"),
+            "on_reject": task.get("on_reject"), "dynamic_corrections": dynamic, "warnings": warnings,
+        })
+    return preview

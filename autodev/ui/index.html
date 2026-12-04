@@ -31,6 +31,14 @@
     <div id="service-recovery" class="controls" hidden></div>
     <section id="installation-verification" aria-label="Installation checks" hidden></section>
     <div class="board" id="board" aria-label="Projects"></div>
+    <dialog id="plan-preview-dialog" aria-labelledby="plan-preview-title">
+      <div class="setup-form">
+        <h2 id="plan-preview-title">Plan preview</h2>
+        <p id="plan-preview-status" role="status"></p>
+        <ol id="plan-preview-tasks"></ol>
+        <div class="controls"><button type="button" id="close-plan-preview">Close</button></div>
+      </div>
+    </dialog>
     <dialog id="recovery-dialog" aria-labelledby="recovery-title">
       <div class="setup-form">
         <h2 id="recovery-title">AutoDev help</h2>

@@ -404,7 +404,10 @@ class Pilot:
                 entry, reason = plan.next_task(self.router, key)
                 if entry is None:
                     if reason != reported:
-                        report({"standing_plan": {"project": key, "task": active_task, "state": reason}})
+                        state = {"project": key, "task": active_task, "state": reason}
+                        if reason == "plan_complete":
+                            state["completion"] = plan.completion_summary(self.router, key)
+                        report({"standing_plan": state})
                         reported = reason
                     if reason == "plan_complete":
                         return

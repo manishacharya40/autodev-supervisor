@@ -55,5 +55,9 @@ dialog::backdrop { background:rgb(9 13 20 / .74); }
 .model-picker { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:end; }
 .catalog-status:empty,.model-ranking:empty { display:none; }
 .form-status:empty { display:none; }
+#plan-preview-status:empty { display:none; }
+#plan-preview-tasks { margin:0; padding-left:24px; }
+#plan-preview-tasks li h3 { font-size:.94rem; margin:0 0 4px; }
+#plan-preview-tasks pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:.4rem 0; }
 .history { width:100%; margin-top:10px; border-collapse:collapse; font-size:.85rem; }
 .history td,.history th { text-align:left; padding:6px; border-bottom:1px solid #374150; overflow-wrap:anywhere; }

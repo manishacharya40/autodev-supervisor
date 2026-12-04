@@ -28,7 +28,7 @@ from .routing import (
     CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, chatgpt_project_identity, conversation_identity,
     desktop_lock,
 )
-from .standing import StandingPlan
+from .standing import StandingPlan, plan_preview
 from .supervisor_briefing import startup_prompt
 
 ASSETS = {
@@ -94,7 +94,7 @@ def _read_reviews(database: Path, *, manual_backups: bool = True) -> dict:
         for project in db.execute("SELECT project_id,repository,conversation_url,generation,paused FROM projects"):
             key = project["project_id"]
             latest = db.execute("""
-                SELECT task_id,state,verdict,evidence_commit,receipt_id,request_id,send_attempts,
+                SELECT task_id,state,verdict,evidence_commit,receipt_id,request_id,send_attempts,send_after,
                     (SELECT recorded_at FROM events e WHERE e.request_id=reviews.request_id
                      ORDER BY sequence DESC LIMIT 1) AS updated_at
                 FROM reviews
@@ -269,7 +269,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                      "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources",
                      "/api/model-options", "/api/model-preferences", "/api/chatgpt-project", "/api/backup-chats",
                      "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat",
-                     "/api/diagnostics", "/api/support/send", "/api/supervisor/start"}
+                     "/api/diagnostics", "/api/support/send", "/api/supervisor/start", "/api/plan-preview"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -554,6 +554,8 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
             project = next((row for row in settings["projects"] if row["id"] == key), None)
             if project is None:
                 raise ValueError("Project is not configured.")
+            if self.path == "/api/plan-preview":
+                return {"tasks": plan_preview(project)}
             router = ReviewRouter(root / "reviews.sqlite3")
             if self.path == "/api/supervisor/start":
                 choice = body.get("delivery_check", "")

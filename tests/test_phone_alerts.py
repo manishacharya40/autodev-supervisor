@@ -113,6 +113,19 @@ class PhoneAlertTests(TestCase):
                                                           "telegram": {"state": "failed"}}}}
         self.assertEqual(set(dict(phone_alerts.needed_alerts(view, now))), {"service:blocked", "installation:ollama"})
 
+    def test_low_backup_warning_is_replaced_by_a_completion_notice(self):
+        project = self.project()
+        project["supervisor"]["backup_chats"]["available"] = [{"name": "private chat name"}]
+        view = {"projects": [project]}
+        self.assertEqual(set(dict(phone_alerts.needed_alerts(view, datetime.now(UTC)))), {"fixture:one-backup"})
+        project["dispatch"] = {"state": "plan_complete", "completion": {
+            "passed": 12, "corrections_passed": 1, "pending_reviews": 0,
+        }}
+        alerts = dict(phone_alerts.needed_alerts(view, datetime.now(UTC)))
+        self.assertEqual(set(alerts), {"fixture:plan-complete"})
+        self.assertIn("Direct passes 12. Correction approvals 1.", alerts["fixture:plan-complete"])
+        self.assertNotIn("private chat name", alerts["fixture:plan-complete"])
+
     def test_alerts_again_when_a_blocker_returns_after_recovery(self):
         view = {"projects": [], "service": {"state": "blocked"}}
         with TemporaryDirectory() as folder, patch.object(phone_alerts, "_require_private"), \

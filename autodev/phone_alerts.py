@@ -181,7 +181,7 @@ def _publish(target: Destination | TelegramDestination, message: str) -> None:
                 or not sent.get("message_id")):
             raise ValueError("Telegram did not confirm the alert. Check your phone before retrying.")
         return
-    headers = {"Authorization": "Bearer " + target.token, "Title": "AutoDev needs you",
+    headers = {"Authorization": "Bearer " + target.token, "Title": "AutoDev",
                "Priority": "high", "Content-Type": "text/plain; charset=utf-8"}
     request = Request(target.url, data=message.encode("utf-8"), headers=headers, method="POST")
     try:
@@ -278,6 +278,17 @@ def needed_alerts(snapshot: dict, now: datetime):
         if not state or state["mode"] != "running":
             continue
         key = project["id"]
+        dispatch = project.get("dispatch") or {}
+        dispatch_state = dispatch.get("state")
+        if dispatch_state == "plan_complete":
+            summary = dispatch.get("completion")
+            if summary:
+                details = (f" Direct passes {summary['passed']}. Correction approvals {summary['corrections_passed']}."
+                           f" Reviews pending {summary['pending_reviews']}.")
+            else:
+                details = ""
+            yield f"{key}:plan-complete", f"An AutoDev plan finished.{details} Open the dashboard for details."
+            continue
         handover = state["handover"]
         if handover and handover["activated_at"] is None:
             generation = handover["generation"]
@@ -294,6 +305,8 @@ def needed_alerts(snapshot: dict, now: datetime):
         if pool and pool["full"] and not pool["available"]:
             yield f"{key}:{state['generation']}:exhausted", "AutoDev needs a new backup chat. Open the dashboard."
             continue
+        if pool and len(pool["available"]) == 1 and not pool["full"]:
+            yield f"{key}:one-backup", "An AutoDev project has one backup chat left. Add another under Backup chats."
         review = state["review"]
         if review and review["state"] in {"submitted", "uncertain"} and _overdue(review.get("updated_at"), now):
             yield (f"{key}:{review['task_id']}:{state['generation']}:receipt",
@@ -302,8 +315,6 @@ def needed_alerts(snapshot: dict, now: datetime):
             yield (f"{key}:{review['task_id']}:{state['generation']}:review-blocked",
                    "AutoDev could not send a review. Open its linked ChatGPT chat, then choose Retry review in the dashboard.")
 
-        dispatch = project.get("dispatch") or {}
-        dispatch_state = dispatch.get("state")
         task = dispatch.get("task") or "project"
         if project.get("checkout_missing"):
             yield f"{key}:checkout", "The AutoDev checkout is missing. Choose Restore checkout in the dashboard."

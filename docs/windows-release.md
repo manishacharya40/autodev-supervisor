@@ -78,6 +78,11 @@ your software requirements, leave it open in ChatGPT Classic, and choose
 before it dispatches the first approved task. Backup chats receive the
 workflow and the current project record when they are selected for handover.
 
+Use **Preview plan** to see each task's file scope, test commands, criteria,
+and pass or rejection path. The preview flags unapproved edits, missing
+code checks, and tasks that the plan never reaches. The project card displays
+automatic waits and the next retry time when AutoDev has scheduled one.
+
 The approved plan is optional. The first entry starts the plan and each
 verified receipt selects the next configured entry. A rejection can route to
 a later pre-approved correction. A withhold stops that project's plan and
@@ -171,6 +176,8 @@ If Telegram is unreachable, AutoDev keeps processing work and records the
 delivery problem under **Phone alerts**. It retries when the connection
 failed before delivery and retains uncertain sends for inspection to avoid
 duplicate alerts.
+AutoDev also sends a completion notice for a finished standing plan and
+warns when a running project has one unused backup chat left.
 
 Use **Change supervisor** with an existing conversation inside the same
 ChatGPT project. AutoDev sends a hash-bound project record containing
