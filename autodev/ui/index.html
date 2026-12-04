@@ -22,13 +22,36 @@
       <button type="button" id="check-setup">Check setup</button>
       <button type="button" id="resource-settings">Resources</button>
       <button type="button" id="phone-alert-settings">Phone alerts</button>
+      <button type="button" id="get-help">Get help</button>
       <button type="button" id="installation-chat-settings" hidden>Link ChatGPT chat</button>
       <input type="file" id="import-file" accept=".zip" hidden>
     </nav>
     <p id="control-status" role="status"></p>
     <p id="service-status" class="meta" role="status"></p>
+    <div id="service-recovery" class="controls" hidden></div>
     <section id="installation-verification" aria-label="Installation checks" hidden></section>
     <div class="board" id="board" aria-label="Projects"></div>
+    <dialog id="recovery-dialog" aria-labelledby="recovery-title">
+      <div class="setup-form">
+        <h2 id="recovery-title">AutoDev help</h2>
+        <p id="recovery-advice"></p>
+        <div id="recovery-action" class="controls" hidden></div>
+        <label>Diagnostic report<textarea id="recovery-report" rows="7" readonly></textarea></label>
+        <div class="controls">
+          <button type="button" id="copy-diagnostics">Copy report</button>
+          <button type="button" id="save-diagnostics">Save report</button>
+        </div>
+        <form id="support-form" class="setup-form">
+          <label>Dedicated ChatGPT support chat URL<input name="conversation_url" type="url" required></label>
+          <p class="meta">Open this chat in ChatGPT Classic before sending. AutoDev sends the diagnostic report shown above.</p>
+          <div class="controls">
+            <button type="submit">Send report to ChatGPT</button>
+          </div>
+        </form>
+        <p id="recovery-feedback" role="status"></p>
+        <div class="controls"><button type="button" id="close-recovery">Close</button></div>
+      </div>
+    </dialog>
     <dialog id="installation-chat-dialog" aria-labelledby="installation-chat-title">
       <form class="setup-form">
         <h2 id="installation-chat-title">Link ChatGPT chat</h2>

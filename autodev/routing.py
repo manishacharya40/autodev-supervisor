@@ -704,6 +704,14 @@ class ReviewRouter:
                 SELECT 1 FROM handovers WHERE project_id=? AND outgoing_id=? AND activated_at IS NOT NULL
             """, (project, url, project, identifier)).fetchone() is not None
 
+    def require_unbound_chat(self, url: str) -> None:
+        _, identifier = conversation_identity(url)
+        with closing(sqlite3.connect(self.database)) as db:
+            self._check_unused_conversation(db, identifier)
+            if any(conversation_identity(chat["url"])[1] == identifier
+                   for row in db.execute("SELECT chats FROM backup_chat_pools") for chat in json.loads(row[0])):
+                raise ValueError("Choose a support chat outside your saved backup pool.")
+
     @staticmethod
     def _check_unused_conversation(db: sqlite3.Connection, identifier: str) -> None:
         exists = db.execute("""

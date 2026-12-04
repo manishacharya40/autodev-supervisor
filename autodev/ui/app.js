@@ -20,6 +20,16 @@ let resourcePolicy = {};
 let controlToken = "";
 let actionPending = false;
 let refreshPending = false;
+const recoveryDialog = document.querySelector("#recovery-dialog");
+const recoveryReport = document.querySelector("#recovery-report");
+const recoveryFeedback = document.querySelector("#recovery-feedback");
+const recoveryAction = document.querySelector("#recovery-action");
+const supportForm = document.querySelector("#support-form");
+const sendSupport = supportForm.querySelector("button[type=submit]");
+const copyDiagnostics = document.querySelector("#copy-diagnostics");
+const saveDiagnostics = document.querySelector("#save-diagnostics");
+let openDiagnostic = null;
+let latestServiceIssue = null;
 
 const supervisorLabels = {
   queued: ["Waiting for review", "wait"], sending: ["Submitting review", "wait"],
@@ -457,6 +467,16 @@ function renderProject(project, open) {
   const item = node("article", null, "project");
   const info = node("div");
   info.append(node("h2", project.name), node("p", `${project.repository} · ${project.branch}`, "meta"));
+  if (project.recovery) {
+    const controls = node("div", null, "controls");
+    const help = node("button", "What happened?");
+    help.type = "button";
+    help.dataset.action = "project-recovery";
+    help.dataset.project = project.id;
+    help.addEventListener("click", () => openRecovery(project.recovery, project));
+    info.append(node("p", project.recovery.title), controls);
+    controls.append(help);
+  }
   const supervisor = node("div");
   supervisor.append(node("span", "ChatGPT supervisor", "label"));
   const state = project.supervisor;
@@ -716,6 +736,117 @@ function renderProject(project, open) {
   return item;
 }
 
+function showRecoveryAction(issue, project) {
+  const labels = {
+    retry_review: "Retry review", retry_handover: "Retry handover", restore_checkout: "Restore checkout",
+    check_connection: "Check connection", backup_chats: "Backup chats", resources: "Resources"
+  };
+  recoveryAction.replaceChildren();
+  recoveryAction.hidden = !labels[issue?.action];
+  if (recoveryAction.hidden) return;
+  const action = node("button", labels[issue.action]);
+  action.type = "button";
+  recoveryAction.append(action);
+  action.addEventListener("click", async () => {
+    const payload = {project: project?.id ?? null};
+    const endpoints = {
+      retry_review: "/api/review/retry", retry_handover: "/api/handover/retry",
+      restore_checkout: "/api/restore-checkout"
+    };
+    action.disabled = true;
+    try {
+      if (endpoints[issue.action]) {
+        if (issue.action === "retry_review") payload.request_id = project.supervisor.review.request_id;
+        await request(endpoints[issue.action], payload);
+        controlStatus.textContent = issue.action === "restore_checkout" ? "Checkout restored." : "Retry requested.";
+        recoveryDialog.close();
+        await refresh();
+        return;
+      }
+      recoveryDialog.close();
+      if (issue.action === "backup_chats") openBackupChats(project);
+      if (issue.action === "resources") document.querySelector("#resource-settings").click();
+      if (issue.action === "check_connection") await setupCheck(payload.project);
+    } catch (error) {
+      recoveryFeedback.textContent = error.message;
+    } finally {
+      action.disabled = false;
+    }
+  });
+}
+
+async function openRecovery(issue = null, project = null) {
+  openDiagnostic = null;
+  const context = {};
+  recoveryDialog.diagnosticContext = context;
+  document.querySelector("#recovery-title").textContent = issue?.title ?? "AutoDev help";
+  document.querySelector("#recovery-advice").textContent = issue?.advice ?? "Prepare a diagnostic report for support.";
+  showRecoveryAction(issue, project);
+  recoveryReport.value = "";
+  recoveryFeedback.textContent = "Preparing the report…";
+  copyDiagnostics.disabled = saveDiagnostics.disabled = sendSupport.disabled = true;
+  supportForm.reset();
+  recoveryDialog.showModal();
+  try {
+    const response = await request("/api/diagnostics", {project:project?.id ?? null});
+    const diagnostic = await response.json();
+    if (recoveryDialog.diagnosticContext !== context) return;
+    openDiagnostic = diagnostic;
+    recoveryReport.value = diagnostic.report;
+    recoveryFeedback.textContent = "";
+    copyDiagnostics.disabled = saveDiagnostics.disabled = sendSupport.disabled = false;
+  } catch {
+    if (recoveryDialog.diagnosticContext !== context) return;
+    recoveryFeedback.textContent = "The report is unavailable. Reopen AutoDev from the Start menu and try again.";
+  }
+}
+
+document.querySelector("#get-help").addEventListener("click", () => openRecovery(latestServiceIssue));
+document.querySelector("#close-recovery").addEventListener("click", () => recoveryDialog.close());
+copyDiagnostics.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(recoveryReport.value);
+    recoveryFeedback.textContent = "Report copied.";
+  } catch {
+    recoveryReport.select();
+    recoveryFeedback.textContent = "Select Save report if clipboard access is unavailable.";
+  }
+});
+saveDiagnostics.addEventListener("click", () => {
+  const url = URL.createObjectURL(new Blob([recoveryReport.value], {type: "application/json"}));
+  const link = node("a");
+  link.href = url;
+  link.download = "autodev-diagnostic-report.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+supportForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!openDiagnostic || sendSupport.disabled) return;
+  const diagnostic = openDiagnostic;
+  sendSupport.disabled = true;
+  recoveryFeedback.textContent = "Checking the open ChatGPT chat…";
+  try {
+    const response = await request("/api/support/send", {
+      ...diagnostic, conversation_url: supportForm.elements.conversation_url.value
+    });
+    const {delivery} = await response.json();
+    if (openDiagnostic !== diagnostic) return;
+    if (delivery === "submitted") {
+      recoveryFeedback.textContent = "Report sent. Check your support chat for a reply.";
+    } else if (delivery === "blocked") {
+      recoveryFeedback.textContent = "Open the exact support chat in ChatGPT Classic, then try again.";
+      sendSupport.disabled = false;
+    } else {
+      recoveryFeedback.textContent = "Delivery is uncertain. Check the support chat before sending another report.";
+    }
+  } catch (error) {
+    if (openDiagnostic !== diagnostic) return;
+    recoveryFeedback.textContent = error.message;
+    sendSupport.disabled = false;
+  }
+});
+
 async function refresh() {
   if (refreshPending) return;
   refreshPending = true;
@@ -724,6 +855,10 @@ async function refresh() {
     if (!response.ok) throw new Error("Status unavailable");
     const state = await response.json();
     phoneAlerts = state.phone_alerts;
+    latestServiceIssue = state.recovery;
+    const serviceRecovery = document.querySelector("#service-recovery");
+    serviceRecovery.hidden = !latestServiceIssue;
+    serviceRecovery.replaceChildren(node("p", latestServiceIssue?.title));
     resourcePolicy = state.resources;
     const runtime = state.runtime;
     const health = Object.entries(state.health ?? {})

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from datetime import UTC, datetime
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,12 +15,12 @@ import subprocess
 import sys
 import zipfile
 
-from . import first_run, phone_alerts
+from . import first_run, phone_alerts, recovery
 from .canvas import conversation_status
 from .desktop import WindowsDesktop
 from .github import GitHubReader, IssueReceiptReader, _repository, _safe_path
 from .handover import HandoverService
-from .model_failover import atomic_write_json
+from .model_failover import atomic_write_json, read_json
 from .opencode_models import OpenCodeModels, model_preferences, model_preferences_file, validate_ranking
 from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
 from .resources import resource_policy
@@ -182,6 +183,7 @@ def snapshot(config: Path, *, include_canvas: bool = True, phone_settings_data: 
             "receipt_issue": (f"https://github.com/{project['receipts']['repository']}/issues/{project['receipts']['issue']}"
                               if "receipts" in project else None),
         })
+        rows[-1]["recovery"] = recovery.project_issue(rows[-1])
     try:
         service = json.loads((config.parent / "service.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -211,6 +213,7 @@ def snapshot(config: Path, *, include_canvas: bool = True, phone_settings_data: 
     except (OSError, ValueError, KeyError):
         pass
     return {"observed_at": now.isoformat(), "projects": rows, "service": service,
+            "recovery": recovery.service_issue({"service": service, "health": health}),
             "runtime": runtime, "health": health,
             "phone_alerts": phone_alerts.status(config.parent, settings_data=phone_settings_data),
             "installation_verification": first_run.status(config.parent),
@@ -249,11 +252,13 @@ def dependency_check(settings: dict, selected: str | None) -> dict:
 def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify_installation: bool = False):
     alerts_data = phone_settings_data or config.parent
     action_token = secrets.token_urlsafe(32)
+    diagnostic_key = secrets.token_bytes(32)
     control_paths = {f"/api/control/{action}": action for action in CONTROL_TRANSITIONS}
     local_actions = {"/api/projects", "/api/handover", "/api/handover/retry", "/api/review/retry",
                      "/api/export", "/api/import", "/api/setup-check", "/api/restore-checkout", "/api/resources",
                      "/api/model-options", "/api/model-preferences", "/api/chatgpt-project", "/api/backup-chats",
-                     "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat"}
+                     "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat",
+                     "/api/diagnostics", "/api/support/send"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -301,7 +306,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     self._send(200, "application/zip", export_projects(config))
                     return
                 limit = 32768 if self.path in {"/api/projects", "/api/model-preferences", "/api/backup-chats",
-                                               "/api/phone-alerts"} else 512
+                                               "/api/phone-alerts", "/api/support/send"} else 512
                 if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= limit:
                     raise ValueError("Invalid request")
                 body = json.loads(self.rfile.read(length))
@@ -337,8 +342,49 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
             self._send(200, "application/json", json.dumps({"projects": scopes}).encode())
 
         def _local_action(self, body):
+            if self.path == "/api/diagnostics":
+                if not isinstance(body, dict):
+                    raise ValueError("Choose a project for the diagnostic report.")
+                selected = body.get("project")
+                try:
+                    current = snapshot(config, include_canvas=False, phone_settings_data=alerts_data)
+                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                    current = {"state_unavailable": True, "projects": []}
+                    selected = None
+                project = next((p for p in current["projects"] if p["id"] == selected), None)
+                if selected is not None and project is None:
+                    raise ValueError("The selected project is unavailable.")
+                report = json.dumps(recovery.diagnostic_report(current, project), indent=2, ensure_ascii=True)
+                signature = hmac.digest(diagnostic_key, report.encode("ascii"), "sha256").hex()
+                return {"report": report, "signature": signature}
             settings = json.loads(config.read_text(encoding="utf-8-sig"))
             root = (config.parent / settings["state"]).resolve()
+            if self.path == "/api/support/send":
+                if not isinstance(body, dict):
+                    raise ValueError("Enter a support chat and prepare a diagnostic report.")
+                url, report, signature = (body.get(field) for field in ("conversation_url", "report", "signature"))
+                if (not isinstance(report, str) or not report.isascii() or not isinstance(signature, str)
+                        or not signature.isascii()
+                        or not hmac.compare_digest(hmac.digest(diagnostic_key, report.encode("ascii"), "sha256").hex(),
+                                                   signature)):
+                    raise ValueError("Prepare a fresh copy of the diagnostic report before sending.")
+                if not isinstance(url, str):
+                    raise ValueError("Enter the URL of a dedicated ChatGPT support chat.")
+                url = url.strip()
+                _, identifier = conversation_identity(url)
+                if any(conversation_identity(project["conversation_url"])[1] == identifier
+                       for project in settings["projects"]):
+                    raise ValueError("Choose a support chat separate from your project supervisor.")
+                binding = read_json(config.parent / first_run.BINDING)
+                if binding and conversation_identity(binding["conversation_url"])[1] == identifier:
+                    raise ValueError("Choose a separate support chat.")
+                router = ReviewRouter(root / "reviews.sqlite3")
+                with desktop_lock(router.lock_path):
+                    router.require_unbound_chat(url)
+                    delivery = WindowsDesktop(lambda _: "").send_text(
+                        url, "Help me diagnose this AutoDev problem using the report below. "
+                        "Ask before taking external actions.\n\n" + report, require_active=True)
+                return {"delivery": delivery.value}
             if self.path == "/api/phone-alerts":
                 phone_alerts.enable_and_test(alerts_data, body)
                 return phone_alerts.status(config.parent, settings_data=alerts_data)
