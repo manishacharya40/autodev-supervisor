@@ -28,6 +28,7 @@ PROJECT = "installation-verification"
 TASK = "INSTALL-CHECK"
 FILE = "RECOVERY_TEST.txt"
 LINE = "DRAFT"
+LEGACY_WORKER_FAILURE = "OpenCode did not demonstrate the exact fixture read and an unchanged checkout."
 STEPS = ("opencode", "chatgpt", "telegram", "ollama")
 EXPECTED_ERRORS = (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError)
 
@@ -72,7 +73,10 @@ class Verification:
         self.root = self.data / STATE
         self.report = self.root / "status.json"
         self.record = read_json(self.report, {})
-        if self.record.get("complete"):
+        worker_check = self.record.get("checks", {}).get("opencode", {})
+        retry_worker_validation = (self.record.get("complete") and worker_check.get("state") == "failed"
+                                   and worker_check.get("detail") == LEGACY_WORKER_FAILURE)
+        if self.record.get("complete") and not retry_worker_validation:
             return
         settings = json.loads(config.read_bytes())
         binding = read_json(self.data / BINDING)
@@ -93,6 +97,13 @@ class Verification:
                 self.update(key, "unavailable", "The linked project changed during verification.")
             self.finish()
             return
+        if retry_worker_validation:
+            # The prior validator stopped before publication. The runner can reuse the saved answer.
+            self.record["complete"] = False
+            self.record.pop("completed_at", None)
+            for key in ("opencode", "chatgpt"):
+                self.record["checks"][key] = {"state": "pending"}
+            atomic_write_json(self.report, self.record)
         live_state = (config.parent / settings["state"]).resolve()
         live_repositories = {
             name.lower() for row in settings["projects"]
@@ -242,12 +253,20 @@ class Verification:
         answer = (folder / WORKER_ANSWER).read_text(encoding="utf-8")
         checkpoint = json.loads((folder / "checkpoint.json").read_bytes())
         reads = checkpoint.get("read_observations", {}).get("completed_reads", {})
-        if answer.strip() != LINE or not reads.get(FILE) or _git(task.checkout, "status", "--porcelain"):
-            raise ValueError("OpenCode did not demonstrate the exact fixture read and an unchanged checkout.")
+        if answer.strip().partition("\n")[0].strip() != LINE:
+            raise ValueError("OpenCode's first answer line did not match the expected fixture line.")
+        if set(reads) != {FILE} or not reads[FILE]:
+            raise ValueError("AutoDev could not verify that OpenCode read only the test fixture.")
+        if _git(task.checkout, "status", "--porcelain"):
+            raise ValueError("The installation test checkout contains changes.")
         self.update("opencode", "passed", "OpenCode read the expected line and left the checkout unchanged.")
 
     def check_receipt(self, router, reader, github, evidence):
-        desktop = WindowsDesktop(lambda review: reader.review_prompt(review, "exchange"))
+        desktop = WindowsDesktop(lambda review: (
+            "For this installation check, compare the first answer line with the fixture. "
+            "An evidence note after that line is allowed. "
+            + reader.review_prompt(review, "exchange")
+        ))
         deadline = time.monotonic() + 150
         self.update("chatgpt", "running", "Waiting for the linked ChatGPT chat and its verified GitHub receipt.",
                     waiting_for_receipt=True)

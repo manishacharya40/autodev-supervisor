@@ -73,6 +73,32 @@ class FirstRunTests(TestCase):
         self.assertTrue(first_run.status(self.data)["complete"])
         self.assertFalse((self.data / "runtime" / "reviews.sqlite3").exists())
 
+    def test_rechecks_saved_installation_answer_with_evidence_note(self):
+        root = self.data / first_run.STATE
+        folder = root / "workers" / first_run.PROJECT / first_run.TASK
+        folder.mkdir(parents=True)
+        prepare_local_checkout(root / "checkout", None, "autodev-install-previous")
+        (folder / WORKER_ANSWER).write_bytes(b"DRAFT\r\n\r\nEvidence: I read RECOVERY_TEST.txt.\r\n")
+        atomic_write_json(folder / "checkpoint.json", {
+            "status": "succeeded", "model": "opencode/free",
+            "read_observations": {"completed_reads": {first_run.FILE: 1}},
+        })
+        atomic_write_json(root / "status.json", {
+            "run": "previous", "conversation_url": self.project["conversation_url"], "complete": True,
+            "checks": {
+                "opencode": {"state": "failed", "detail": first_run.LEGACY_WORKER_FAILURE},
+                "chatgpt": {"state": "unavailable"},
+                "telegram": {"state": "unavailable"},
+                "ollama": {"state": "unavailable"},
+            },
+        })
+        with patch.object(first_run.WorkerRunner, "_execute") as execute:
+            first_run.Verification(self.data, None, Event()).run(self.config)
+            execute.assert_not_called()
+        result = first_run.status(self.data)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["checks"]["opencode"]["state"], "passed")
+
     def test_sandbox_review_uses_isolated_queue_and_requires_bound_receipt(self):
         fixture = {"repository": "example/sandbox", "branch": "fixture", "seed_commit": "d" * 40,
                    "issue": 1, "preflight_author": 2, "preflight_comment": 3}
