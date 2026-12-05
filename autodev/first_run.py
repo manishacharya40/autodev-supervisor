@@ -29,6 +29,7 @@ TASK = "INSTALL-CHECK"
 FILE = "RECOVERY_TEST.txt"
 LINE = "DRAFT"
 LEGACY_WORKER_FAILURE = "OpenCode did not demonstrate the exact fixture read and an unchanged checkout."
+ANSWER_MISMATCH = "OpenCode's first answer line did not match the expected fixture line."
 STEPS = ("opencode", "chatgpt", "telegram", "ollama")
 EXPECTED_ERRORS = (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError)
 
@@ -50,7 +51,19 @@ def status(data: Path) -> dict | None:
     record = read_json(data / STATE / "status.json")
     if record is None:
         return None
-    return {"complete": record["complete"], "checks": record["checks"]}
+    checks = record["checks"]
+    worker = checks["opencode"]
+    if worker.get("state") == "failed" and worker.get("detail") == ANSWER_MISMATCH:
+        answer_file = data / STATE / "workers" / PROJECT / TASK / WORKER_ANSWER
+        try:
+            with answer_file.open(encoding="utf-8", errors="replace") as stream:
+                first_line = safe_message(stream.read(4096).lstrip().partition("\n")[0], limit=160)
+        except OSError:
+            first_line = ""
+        if first_line:
+            detail = f'{ANSWER_MISMATCH} Expected {LINE}. OpenCode returned “{first_line}” on the first line.'
+            checks = {**checks, "opencode": {**worker, "detail": detail}}
+    return {"complete": record["complete"], "checks": checks}
 
 
 def link(data: Path, url: str) -> None:
@@ -254,7 +267,7 @@ class Verification:
         checkpoint = json.loads((folder / "checkpoint.json").read_bytes())
         reads = checkpoint.get("read_observations", {}).get("completed_reads", {})
         if answer.strip().partition("\n")[0].strip() != LINE:
-            raise ValueError("OpenCode's first answer line did not match the expected fixture line.")
+            raise ValueError(ANSWER_MISMATCH)
         if set(reads) != {FILE} or not reads[FILE]:
             raise ValueError("AutoDev could not verify that OpenCode read only the test fixture.")
         if _git(task.checkout, "status", "--porcelain"):
