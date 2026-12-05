@@ -25,12 +25,14 @@ from .model_failover import atomic_write_json, moment, read_json
 from .opencode_models import OpenCodeModels, model_preferences, model_preferences_file, validate_ranking
 from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
 from .project_templates import ProjectTemplates, project_model_defaults
+from .repository_setup import desktop_checkout, prepare_checkout, prepare_receipt_issue, verified_receipt_identity
 from .resources import resource_policy
 from .run_report import build_report
 from .routing import (
     CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, chatgpt_project_identity, conversation_identity,
     desktop_lock,
 )
+from .sandbox_review import find_opencode
 from .standing import StandingPlan, plan_preview
 from .supervisor_briefing import startup_prompt
 from .worker import PROGRESS_FILE, SAVED_EDITS, SAVED_EDITS_LIMIT
@@ -550,32 +552,53 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 restored = restore_checkout(config, body["project"])
                 return {"checkout": str(restored)}
             if self.path == "/api/projects":
-                key = body["id"]
-                fields = ("name", "repository", "checkout", "branch", "conversation_url",
-                          "receipt_repository", "provider", "credential_profile", "executable")
-                if not isinstance(key, str) or not TASK.fullmatch(key) or any(
-                        not isinstance(body.get(field), str) or not body[field].strip() for field in fields):
-                    raise ValueError("Enter a valid project ID and complete all project fields.")
-                repository = _repository(body["repository"])
-                conversation_identity(body["conversation_url"])
-                checkout = Path(body["checkout"])
+                text_fields = ("repository", "id", "name", "checkout", "branch", "conversation_url",
+                               "chatgpt_project_url", "receipt_repository", "executable", "provider", "credential_profile")
+                if not isinstance(body, dict) or any(not isinstance(body.get(field, ""), str) for field in text_fields):
+                    raise ValueError("Enter a GitHub repository and valid project settings.")
+                repository = _repository(body["repository"].strip().removeprefix("https://github.com/")
+                                         .rstrip("/").removesuffix(".git"))
+                repo_name = repository.split("/", 1)[1]
+                default_key = repo_name if repo_name[0].isalnum() else f"project-{repo_name}"
+                key = body.get("id", "").strip() or default_key
+                if not TASK.fullmatch(key):
+                    raise ValueError("Enter a valid project ID in Advanced settings.")
+                conversation = body.get("conversation_url", "").strip()
+                if not conversation:
+                    try:
+                        conversation = WindowsDesktop.discover_open_chat()
+                        if conversation_identity(conversation)[0] is None:
+                            raise ValueError("Expected a conversation inside a Project.")
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        raise ValueError("Open the supervisor conversation inside its ChatGPT Project and try again.") from exc
+                project_path, _ = conversation_identity(conversation)
+                checkout_text = body.get("checkout", "")
+                managed = not checkout_text.strip()
+                checkout = desktop_checkout(key) if managed else Path(checkout_text.strip())
                 if not checkout.is_absolute() or checkout.resolve().is_relative_to(root) or root.is_relative_to(checkout.resolve()):
                     raise ValueError("Choose an absolute checkout path outside AutoDev state.")
-                _safe_path(body["branch"])
-                reader = IssueReceiptReader(_repository(body["receipt_repository"]),
-                                            body["receipt_issue"], body["receipt_author"], body["receipt_app"])
-                project = {field: body[field] for field in ("id", "name", "checkout", "branch", "conversation_url")}
+                if managed and checkout.resolve() != checkout:
+                    raise ValueError("AutoDev's managed checkout path points to another folder.")
+                branch = _safe_path(body.get("branch", "").strip() or "development")
+                receipt_repository = body.get("receipt_repository", "").strip()
+                receipt_fields = [body.get(field) for field in ("receipt_issue", "receipt_author", "receipt_app")]
+                reader = (IssueReceiptReader(_repository(receipt_repository or repository), *receipt_fields)
+                          if receipt_repository or any(receipt_fields) else None)
+                identity = None if reader else verified_receipt_identity(config.parent)
+                executable = body.get("executable", "").strip() or str(find_opencode({}))
+                project = {"id": key, "name": body.get("name", "").strip() or repo_name, "branch": branch,
+                           "conversation_url": conversation, "checkout": str(checkout)}
                 if body.get("chatgpt_project_url"):
                     selected = body["chatgpt_project_url"]
-                    if (not isinstance(selected, str)
-                            or chatgpt_project_identity(selected) != conversation_identity(project["conversation_url"])[0]):
+                    if chatgpt_project_identity(selected) != project_path:
                         raise ValueError("The review conversation must belong to the selected ChatGPT Project")
                     project["chatgpt_project_url"] = selected
+                elif project_path:
+                    project["chatgpt_project_url"] = f"https://chatgpt.com{project_path}/project"
                 project.update(repository=repository, evidence_root="exchange", brief_before_start=True,
-                               receipts={"repository": reader.repository, "issue": reader.issue,
-                                         "author_id": reader.author_id, "app_id": reader.app_id},
-                               opencode={"provider": body["provider"], "credential_profile": body["credential_profile"],
-                                         "settings": {"opencode_executable": body["executable"]}})
+                               opencode={"provider": body.get("provider", "").strip() or "opencode",
+                                         "credential_profile": body.get("credential_profile", "").strip() or "local-open-code",
+                                         "settings": {"opencode_executable": executable}})
                 if "plan" in body:
                     dynamic = body.get("allow_dynamic_readonly_corrections") is True
                     code_corrections = body.get("allow_dynamic_code_corrections") is True
@@ -610,14 +633,22 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     project["initial_model_preferences"] = project_model_defaults(template, project)
                 with desktop_lock(config.with_suffix(".setup.lock")):
                     settings = json.loads(config.read_text(encoding="utf-8-sig"))
-                    if any(p["id"] == key or p["conversation_url"] == body["conversation_url"]
+                    if any(p["id"] == key or p["conversation_url"] == conversation
                            or (config.parent / p["checkout"]).resolve() == checkout.resolve()
                            for p in settings["projects"]):
                         raise ValueError("Project ID, conversation and checkout must be unique.")
+                    create_repository = body.get("create_repository") is True
+                    if managed or not checkout.exists() or create_repository:
+                        prepare_checkout(repository, project["branch"], checkout.resolve(),
+                                         create_repository=create_repository)
+                    if reader is None:
+                        reader = prepare_receipt_issue(repository, key, identity)
+                    project["receipts"] = {"repository": reader.repository, "issue": reader.issue,
+                                           "author_id": reader.author_id, "app_id": reader.app_id}
                     router = ReviewRouter(root / "reviews.sqlite3")
                     router.register(key, project["name"], repository, project["conversation_url"], reader.source,
                                     brief_before_start=True)
-                    if conversation_identity(project["conversation_url"])[0]:
+                    if project_path:
                         router.set_backup_chats(key, [])
                     settings["projects"].append(project)
                     atomic_write_json(config, settings)

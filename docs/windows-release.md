@@ -71,11 +71,18 @@ links, and project databases out of published release assets.
 
 ## Project setup and standing policy
 
-Use an isolated checkout and branch per project. Choose the GitHub receipt issue
-and the author and app IDs verified by the registration preflight. Enter the
-exact private ChatGPT conversation URL. AutoDev verifies that route before
-submitting an instruction. ChatGPT Desktop and GitHub sign-in remain separate
-local authentication steps.
+Create the GitHub repository and open the supervisor conversation inside its
+ChatGPT Project in ChatGPT Classic. In AutoDev, select **Add project**, enter
+the repository's URL, and select **Save project**. AutoDev links the open
+chat, finds OpenCode, and creates a dedicated review issue using the identity
+verified during first-run setup. It prepares a checkout under **Desktop →
+AutoDev Projects** and creates the development branch when needed. An empty
+repository receives an initial README commit.
+
+Use **Advanced settings** to supply an existing checkout, branch, receipt
+issue, or approved standing plan. You can also ask AutoDev to create a private
+GitHub repository from that section if the signed-in account can create it.
+GitHub CLI and ChatGPT Classic use their own sign-ins.
 
 New projects created in the dashboard wait on hold. Give the primary chat
 your software requirements, leave it open in ChatGPT Classic, and choose

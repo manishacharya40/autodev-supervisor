@@ -41,6 +41,7 @@ dialog { color:inherit; background:#1a2430; border:1px solid #52627b; border-rad
 dialog::backdrop { background:rgb(9 13 20 / .74); }
 .setup-form { display:grid; gap:12px; padding:10px; }
 .setup-form label { display:grid; gap:4px; font-size:.9rem; }
+.project-advanced[open] { display:grid; gap:12px; }
 .setup-form label[hidden] { display:none; }
 .setup-form label.check-row { display:flex; align-items:center; gap:8px; }
 .setup-form .check-row input { width:auto; }

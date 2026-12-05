@@ -123,6 +123,7 @@ function setupForm(dialog, path, transform) {
   form.addEventListener("submit", async event => {
     event.preventDefault();
     const status = form.querySelector(".form-status");
+    if (path === "/api/projects") status.textContent = "Preparing the project…";
     const submits = form.querySelectorAll("button[type=submit]");
     submits.forEach(button => { button.disabled = true; });
     try {
@@ -212,6 +213,7 @@ setupForm(projectDialog, "/api/projects", data => {
     else delete data[field];
   }
   data.publish_worker_answer = data.publish_worker_answer === "on";
+  data.create_repository = data.create_repository === "on";
   data.allow_dynamic_readonly_corrections = data.allow_dynamic_readonly_corrections === "on";
   data.allow_dynamic_code_corrections = data.allow_dynamic_code_corrections === "on";
   return data;
@@ -223,6 +225,7 @@ const templateRow = document.querySelector("#template-picker-row");
 let appliedTemplate = "";
 async function openProjectForm() {
   projectForm.reset();
+  document.querySelector("#project-advanced-settings").open = false;
   appliedTemplate = "";
   const feedback = projectForm.querySelector(".form-status");
   feedback.textContent = "";
@@ -267,11 +270,6 @@ templatePicker.addEventListener("change", async () => {
     templatePicker.disabled = false;
     saveProject.disabled = false;
   }
-});
-document.querySelector("#chatgpt-project-setup").addEventListener("change", event => {
-  document.querySelector("#chatgpt-project-help").textContent = event.target.value === "create"
-    ? "Choose New project in ChatGPT Classic, name it, and open its first review chat."
-    : "Open a review chat in an existing Project in ChatGPT Classic.";
 });
 document.querySelector("#detect-chatgpt-project").addEventListener("click", async event => {
   const button = event.currentTarget;
