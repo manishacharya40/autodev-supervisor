@@ -23,7 +23,9 @@ def request_file(root, project_id):
 def setup_prompt(project, reader=None, request_id=None):
     setup = (
         f"AutoDev setup for project {project['id']}. The owner has linked this chat as supervisor. "
-        "The project is on hold. Do not dispatch tasks, change files, or start any previous controller.\n\n"
+        "The project is on hold. Do not dispatch tasks, change files, or start any previous controller. "
+        "After the owner approves the plan in AutoDev, AutoDev starts OpenCode and sends you review requests. "
+        "Wait for those requests.\n\n"
         + WORKFLOW
     )
     if reader is None:

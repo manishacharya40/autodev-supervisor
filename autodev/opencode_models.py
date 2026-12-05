@@ -26,7 +26,7 @@ def model_preferences(root: Path, project: str, *, defaults: dict | None = None)
     try:
         return json.loads(model_preferences_file(root, project).read_bytes())
     except FileNotFoundError:
-        return defaults if defaults is not None else {"ollama_fallback": False, "rankings": {}}
+        return defaults if defaults is not None else {"ollama_fallback": True, "rankings": {}}
 
 
 def validate_ranking(value, provider: str) -> list[str]:

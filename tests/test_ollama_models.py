@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from autodev import model_failover as upstream
 from autodev import ollama_models as ollama
-from autodev.opencode_models import OpenCodeModels
+from autodev.opencode_models import OpenCodeModels, model_preferences
 
 
 class OllamaModelTests(unittest.TestCase):
@@ -40,8 +40,11 @@ class OllamaModelTests(unittest.TestCase):
         with (TemporaryDirectory() as temp,
               patch.object(upstream, "discover_models", return_value=catalog),
               patch.object(ollama, "local_models", return_value=[local]) as local_catalog):
-            pool = OpenCodeModels(Path(temp), "opencode", "fixture", {"ollama_fallback": True,
-                                                                        "model_preferred": [paid.qualified_id]})
+            preferences = model_preferences(Path(temp), "fixture")
+            pool = OpenCodeModels(Path(temp), "opencode", "fixture", {
+                "ollama_fallback": preferences["ollama_fallback"],
+                "model_preferred": [paid.qualified_id],
+            })
             self.assertEqual(pool.select()[0], hosted)
             local_catalog.assert_not_called()
             pool.settings["model_preferred"] = [local.qualified_id, hosted.qualified_id]

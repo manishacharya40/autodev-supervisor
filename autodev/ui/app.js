@@ -36,6 +36,7 @@ const planPreviewTasks = document.querySelector("#plan-preview-tasks");
 const planPreviewStatus = document.querySelector("#plan-preview-status");
 const approveChatPlan = document.querySelector("#approve-chat-plan");
 const requestingChatPlans = new Set();
+const newProjectSetups = new Set();
 let openDiagnostic = null;
 let latestServiceIssue = null;
 
@@ -131,6 +132,7 @@ function setupForm(dialog, path, transform) {
     try {
       const response = await request(path, transform(Object.fromEntries(new FormData(form)), event.submitter));
       const project = path === "/api/projects" ? await response.json() : null;
+      if (project && !project.delivery) newProjectSetups.add(project.project);
       dialog.close();
       controlStatus.textContent = path === "/api/handover" ? "Handover prepared. Waiting for the new supervisor."
         : path === "/api/project-templates" ? "Template saved."
@@ -138,7 +140,7 @@ function setupForm(dialog, path, transform) {
         : path === "/api/resources" ? "Resource settings saved."
         : path === "/api/model-preferences" ? "Model choices saved."
         : path === "/api/backup-chats" ? "Backup chats saved."
-        : `Project saved on hold. ${project.reused_checkout ? "Using existing checkout" : "Checkout created"} at ${project.checkout}.`;
+        : project.delivery === "submitted" ? "Project started." : "Project added.";
       await refresh();
     } catch (error) {
       status.textContent = error.message;
@@ -566,9 +568,12 @@ async function openPlanPreview(project, draft = false) {
       approveChatPlan.onclick = async () => {
         approveChatPlan.disabled = true;
         try {
-          await request("/api/chat-plan", {project:project.id, operation:"approve", request_id});
+          const result = await request("/api/chat-plan", {project:project.id, operation:"approve", request_id});
+          const {delivery} = await result.json();
           planPreviewDialog.close();
-          controlStatus.textContent = "Plan approved. The project is on hold until you start it.";
+          controlStatus.textContent = delivery === "submitted"
+            ? "Plan approved. The project is running."
+            : "Plan approved. Use Finish setup on the project card to continue.";
           await refresh();
         } catch (error) {
           planPreviewStatus.textContent = error.message;
@@ -706,7 +711,7 @@ function renderProject(project, open) {
     && Date.now() - new Date(review.updated_at).valueOf() > 5 * 60 * 1000;
   const supervisorState = !project.registered ? ["Setup needed", "wait"]
     : briefing?.state === "uncertain" ? ["Check briefing delivery", "wait"]
-    : briefing ? ["Waiting for supervisor briefing", "wait"]
+    : briefing ? ["Setting up", "wait"]
     : state.mode === "stopped" ? ["Stopped", "wait"]
     : state.mode === "paused" ? ["Paused", "wait"]
     : awaitingHandover ? [notice ? "Open backup chat" : "Handing over", "wait"]
@@ -716,6 +721,7 @@ function renderProject(project, open) {
     : (supervisorLabels[review?.state] ?? ["No review recorded", ""]);
   supervisor.append(badge(supervisorState));
   const chatPlan = project.chat_plan;
+  const projectTools = node("div", null, "controls");
   const planMessage = {
     sending: "Checking whether the setup message reached the linked chat.",
     submitted: "Asked the linked chat for its plan. If ChatGPT asks for GitHub permission, allow the plan comment.",
@@ -725,22 +731,22 @@ function renderProject(project, open) {
     private_issue_needed: "Automatic plan transfer needs a private GitHub review issue.",
     unavailable: "The linked chat needs more information. Reply in that chat and AutoDev will watch for the draft.",
     invalid: "The linked chat returned a plan AutoDev could not read. You can request it again.",
-    draft: "The linked chat returned a plan. Review it before starting.",
+    draft: "Review the plan to start the project.",
   }[chatPlan];
   if (briefing && !project.plan.length && planMessage) supervisor.append(node("p", planMessage, "meta"));
   if (briefing && (project.plan.length || !planMessage)) {
     const guidance = briefing.state === "uncertain"
       ? "Check the primary chat for the start message. Confirm if you see it, or retry after checking that it is absent."
-      : "Open the primary chat in ChatGPT Classic. Start with briefing will release the hold and explain the workflow.";
+      : project.plan.length ? "Setup needs one more step before the project can start."
+        : "Open the linked chat in ChatGPT Classic to finish setup.";
     supervisor.append(node("p", guidance, "meta"));
   }
   if (review?.task_id) supervisor.append(node("p", review.task_id, "meta"));
   if (notice) {
     supervisor.append(node("p", notice.message, "meta"));
-  } else if (pool) {
+  } else if (pool && state.mode === "running" && project.dispatch?.state !== "plan_complete") {
     const left = pool.available.length;
-    supervisor.append(node("p", left === 1 ? "1 backup chat ready" : `${left} backup chats ready`, "meta"));
-    if (left === 1 && state.mode === "running" && project.dispatch?.state !== "plan_complete") {
+    if (left === 1) {
       supervisor.append(badge(["Only one backup left", "wait"]));
     }
   }
@@ -775,11 +781,10 @@ function renderProject(project, open) {
     const available = state.mode === "stopped" ? [["start", "Start"]]
       : [[state.mode === "paused" ? "resume" : "pause", state.mode === "paused" ? "Resume" : "Pause"],
          ["stop", "Stop"]];
-    if (briefing && (briefing.state === "uncertain" || project.plan.length
-        || !["sending", "submitted", "uncertain", "draft"].includes(chatPlan))) {
+    if (briefing && (briefing.state === "uncertain" || project.plan.length)) {
       const uncertain = briefing.state === "uncertain";
       const choices = uncertain ? [["delivered", "Confirm briefing delivered"], ["absent", "Retry after checking"]]
-        : [["", project.plan.length && chatPlan === "draft" ? "Start project" : "Start with briefing"]];
+        : [["", "Finish setup"]];
       for (const [choice, label] of choices) {
         const button = node("button", label);
         button.type = "button";
@@ -814,15 +819,15 @@ function renderProject(project, open) {
         handoverDialog.showModal();
       }
     });
-    actions.append(handoverButton);
+    (awaitingHandover && handover.delivery === "blocked" ? actions : projectTools).append(handoverButton);
     if (project.plan.length) {
       const preview = node("button", "Preview plan");
       preview.type = "button";
       preview.addEventListener("click", () => openPlanPreview(project));
-      actions.append(preview);
+      projectTools.append(preview);
     } else if (briefing && briefing.state !== "uncertain") {
       if (chatPlan === "draft") {
-        const preview = node("button", "Review plan from chat");
+        const preview = node("button", "Review and start");
         preview.type = "button";
         preview.addEventListener("click", () => openPlanPreview(project, true));
         actions.append(preview);
@@ -836,7 +841,7 @@ function renderProject(project, open) {
         });
         actions.append(retry);
       } else if (!["submitted", "unavailable", "private_issue_needed"].includes(chatPlan)) {
-        const getPlan = node("button", chatPlan ? "Retry plan request" : "Get plan from chat");
+        const getPlan = node("button", "Finish setup");
         getPlan.type = "button";
         getPlan.disabled = requestingChatPlans.has(project.id);
         getPlan.addEventListener("click", () => requestChatPlan(project, getPlan));
@@ -853,12 +858,12 @@ function renderProject(project, open) {
       const backups = node("button", "Backup chats");
       backups.type = "button";
       backups.addEventListener("click", () => openBackupChats(project));
-      actions.append(backups);
+      projectTools.append(backups);
     }
     const check = node("button", "Check connection");
     check.type = "button";
     check.addEventListener("click", () => setupCheck(project.id));
-    actions.append(check);
+    projectTools.append(check);
     if (state.mode === "running" && !awaitingHandover && review?.state === "blocked" && review.send_attempts >= 4) {
       const retry = node("button", "Retry review");
       retry.type = "button";
@@ -875,7 +880,7 @@ function renderProject(project, open) {
     const models = node("button", "Worker models");
     models.type = "button";
     models.addEventListener("click", () => openModelEditor(project));
-    actions.append(models);
+    projectTools.append(models);
     if (project.template_available) {
       const template = node("button", "Save as template");
       template.type = "button";
@@ -886,7 +891,7 @@ function renderProject(project, open) {
         form.querySelector(".form-status").textContent = "";
         saveTemplateDialog.showModal();
       });
-      actions.append(template);
+      projectTools.append(template);
     }
     if (project.checkout_missing) {
       const restore = node("button", "Restore checkout");
@@ -910,7 +915,7 @@ function renderProject(project, open) {
   const details = node("details", null, "details");
   details.dataset.project = project.id;
   details.open = open.has(project.id);
-  details.append(node("summary", "Details"));
+  details.append(node("summary", "Details and settings"), projectTools);
   const reportControls = node("div", null, "controls");
   if (briefing && briefing.state !== "uncertain" && !project.plan.length) {
     const load = node("button", "Load approved plan file");
@@ -920,6 +925,10 @@ function renderProject(project, open) {
       planFile.click();
     });
     reportControls.append(load);
+    const reviewOnly = node("button", "Start reviews only");
+    reviewOnly.type = "button";
+    reviewOnly.addEventListener("click", () => startSupervisor(project, ""));
+    reportControls.append(reviewOnly);
   }
   const report = node("button", "Download run report");
   report.type = "button";
@@ -1258,6 +1267,12 @@ async function refresh() {
     }
     const newNotice = notices.find(notice => !shownHandoverNotices.has(notice.key));
     if (newNotice && !document.querySelector("dialog[open]")) showHandoverNotice(newNotice);
+    const ready = state.projects.find(project => newProjectSetups.has(project.id)
+      && project.chat_plan === "draft" && project.supervisor?.briefing && !project.plan.length);
+    if (ready && !document.querySelector("dialog[open]")) {
+      newProjectSetups.delete(ready.id);
+      openPlanPreview(ready, true);
+    }
     if (!state.projects.length) board.append(node("p", "No projects are configured.", "empty"));
     if (selected?.action) {
       const same = [...document.querySelectorAll("button[data-action]")].find(button =>

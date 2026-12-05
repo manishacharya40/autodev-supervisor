@@ -36,7 +36,9 @@ a { color:#afc8fc; overflow-wrap:anywhere; }
 #control-status { min-height:1.3em; margin:8px 0; font-size:.88rem; }
 .canvas { margin-top:12px; border-left:2px solid #59768d; padding-left:12px; }
 .canvas h3 { font-size:.92rem; margin:0; }
-.project-actions { margin-top:12px; }
+.project-actions { margin-top:12px; display:flex; align-items:start; gap:14px; flex-wrap:wrap; }
+.dashboard-settings { padding:4px 0; }
+.dashboard-settings .controls { margin-top:8px; }
 dialog { color:inherit; background:#1a2430; border:1px solid #52627b; border-radius:10px; width:min(540px,90vw); max-height:85vh; overflow:auto; }
 dialog::backdrop { background:rgb(9 13 20 / .74); }
 .setup-form { display:grid; gap:12px; padding:10px; }

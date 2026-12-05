@@ -284,7 +284,8 @@ class ReviewRouter:
                            (project_id, datetime.now(UTC).isoformat()))
 
     def start_with_briefing(self, project_id: str, send: Callable[[str], Delivery], *,
-                            confirmed: bool = False, checked_unsent: bool = False) -> Delivery:
+                            confirmed: bool = False, checked_unsent: bool = False,
+                            already_delivered: bool = False) -> Delivery:
         """Release a new project only after delivering its initial supervisor instructions."""
         with desktop_lock(self.lock_path):
             with self.transaction() as db:
@@ -293,13 +294,15 @@ class ReviewRouter:
                     FROM projects JOIN supervisor_briefings USING(project_id) WHERE project_id=?
                 """, (project_id,)).fetchone()
                 expected = {"uncertain"} if confirmed or checked_unsent else {"pending", "blocked"}
+                if already_delivered:
+                    expected = {"pending", "blocked", "uncertain"}
                 if row is None or row["paused"] != ProjectMode.STOPPED or row["state"] not in expected:
                     raise ValueError("This supervisor briefing is no longer waiting for that action.")
-                if not confirmed:
+                if not (confirmed or already_delivered):
                     db.execute("UPDATE supervisor_briefings SET state='uncertain',updated_at=? WHERE project_id=?",
                                (datetime.now(UTC).isoformat(), project_id))
             # A crash during delivery leaves the project stopped and prevents an automatic resend.
-            outcome = Delivery.SUBMITTED if confirmed else send(row["conversation_url"])
+            outcome = Delivery.SUBMITTED if confirmed or already_delivered else send(row["conversation_url"])
             with self.transaction() as db:
                 if outcome == Delivery.SUBMITTED:
                     db.execute("DELETE FROM supervisor_briefings WHERE project_id=?", (project_id,))

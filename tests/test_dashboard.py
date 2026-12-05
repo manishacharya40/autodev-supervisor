@@ -139,7 +139,7 @@ class DashboardTests(unittest.TestCase):
         pool = snapshot(self.config)["projects"][0]["supervisor"]["backup_chats"]
         self.assertEqual(pool, {"full": True, "available": [], "used_count": 0})
 
-    def test_linking_chat_automatically_requests_and_previews_a_bound_draft_on_hold(self):
+    def test_add_project_starts_after_approval_of_a_verified_chat_plan(self):
         self.config.write_text(json.dumps({"state": "runtime", "projects": []}), encoding="utf-8")
         repository = "owner/chat-plan"
         url = sandbox_conversation(6, "chat-plan")
@@ -201,6 +201,25 @@ class DashboardTests(unittest.TestCase):
             preview = post("/api/chat-plan", {**action, "operation": "preview"})
             self.assertEqual(preview["tasks"][0]["id"], "REMAINING")
             post("/api/chat-plan", {**action, "operation": "approve", "request_id": "wrong"}, expected=400)
-            post("/api/chat-plan", {**action, "operation": "approve", "request_id": request_id})
+            approved = post("/api/chat-plan", {**action, "operation": "approve", "request_id": request_id})
+            self.assertEqual(approved["delivery"], "submitted")
+            self.assertEqual(desktop.return_value.send_text.call_count, 1)
             row = snapshot(self.config)["projects"][-1]
-            self.assertEqual((row["plan"], row["supervisor"]["mode"]), (["REMAINING"], "stopped"))
+            self.assertEqual((row["plan"], row["supervisor"]["mode"]), (["REMAINING"], "running"))
+            for action_name, expected in (("pause", "paused"), ("resume", "running"),
+                                          ("stop", "stopped"), ("start", "running")):
+                response = post(f"/api/control/{action_name}", {"project": "chat-plan"})
+                self.assertEqual(response["projects"], ["chat-plan"])
+                self.assertEqual(snapshot(self.config)["projects"][-1]["supervisor"]["mode"], expected)
+
+            planned_checkout = self.root / "preapproved"
+            planned_checkout.mkdir()
+            result = post("/api/projects", {"repository": "owner/preapproved",
+                                           "conversation_url": sandbox_conversation(7, "preapproved"),
+                                           "checkout": str(planned_checkout), "executable": "opencode",
+                                           "receipt_issue": 3, "receipt_author": 10, "receipt_app": 11,
+                                           "plan": payload["plan"]})
+            self.assertEqual(result["delivery"], "submitted")
+            self.assertEqual(snapshot(self.config)["projects"][-1]["supervisor"]["mode"], "running")
+            self.assertEqual(desktop.return_value.send_text.call_count, 2)
+            self.assertIn("AutoDev start instruction", desktop.return_value.send_text.call_args.args[1])

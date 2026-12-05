@@ -87,13 +87,20 @@ accepts a task array or an object with the plan and its permissions. Select a
 saved project template to load its plan and rules. GitHub CLI and ChatGPT
 Classic use their own sign-ins.
 
-New projects created in the dashboard wait on hold. Select **Load approved plan**
-on the saved project to open an approved plan JSON file and preview its tasks.
-Give the primary chat
-your software requirements, leave it open in ChatGPT Classic, and choose
-**Start with briefing**. AutoDev sends the workflow and the start instruction
-before it dispatches the first approved task. Backup chats receive the
-workflow and the current project record when they are selected for handover.
+When you add a project, AutoDev briefs the linked supervisor and asks it to
+return any existing plan through the private GitHub review issue. Choose
+**Approve and start** once you have reviewed the returned tasks. If you supply
+an already approved plan while adding the project, AutoDev briefs the chat
+and starts immediately. If setup needs attention, use the action shown on the
+project card. Use **Pause**, **Resume**, or **Start** to control the project
+after setup. Backup chats receive the workflow and the current project
+record when they are selected for handover.
+
+Open **Details and settings** for project tools such as model preferences
+and backup chats. AutoDev automatically tries compatible installed Ollama
+models when its free hosted pool is unavailable, unless you disable fallback
+in the project's model preferences. **Settings** includes worker limits for
+simultaneous jobs, free RAM, and free disk space.
 
 Use **Preview plan** to see each task's file scope, test commands, criteria,
 and pass or rejection path. The preview flags unapproved edits, missing

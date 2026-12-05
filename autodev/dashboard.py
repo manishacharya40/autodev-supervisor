@@ -360,6 +360,26 @@ def poll_chat_plans(config: Path, gh: GitHubReader) -> None:
                 atomic_write_json(path, {**record, **result})
 
 
+def complete_project_setup(router: ReviewRouter, project: dict, plan_record: dict, choice: str = "") -> str:
+    # The authenticated draft proves the supervisor received the initial workflow.
+    previously_briefed = (plan_record.get("state") == "draft"
+                           and project.get("chat_plan_approval") == plan_record["request_id"])
+    desktop = WindowsDesktop(lambda _: "")
+
+    def brief(url):
+        return desktop.send_text(url, startup_prompt(project, setup_delivered=plan_record.get("state") in {
+            "submitted", "draft", "unavailable", "briefed", "private_issue_needed", "invalid",
+        }), require_active=True)
+
+    try:
+        return router.start_with_briefing(project["id"], brief, confirmed=choice == "delivered",
+                                          checked_unsent=choice == "absent",
+                                          already_delivered=previously_briefed).value
+    except OSError:
+        # The next dashboard snapshot distinguishes an interrupted send from a busy desktop.
+        return "pending"
+
+
 def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify_installation: bool = False):
     alerts_data = phone_settings_data or config.parent
     action_token = secrets.token_urlsafe(32)
@@ -719,14 +739,19 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                         router.set_backup_chats(key, [])
                     settings["projects"].append(project)
                     atomic_write_json(config, settings)
+                    delivery = None
                     try:
-                        with desktop_lock(router.lock_path):
-                            chat_plan.send_request(chat_plan.request_file(root, key), project, GitHubReader(),
-                                                   WindowsDesktop(lambda _: ""))
+                        if project.get("approved_readonly_plan"):
+                            delivery = complete_project_setup(router, project, {})
+                        else:
+                            with desktop_lock(router.lock_path):
+                                chat_plan.send_request(chat_plan.request_file(root, key), project, GitHubReader(),
+                                                       WindowsDesktop(lambda _: ""))
                     except OSError:
                         # The project was saved. Let its card offer a retry when the desktop is free.
                         pass
-                return {"project": key, "checkout": str(checkout), "reused_checkout": current_branch is not None}
+                return {"project": key, "delivery": delivery, "checkout": str(checkout),
+                        "reused_checkout": current_branch is not None}
             key = body["project"]
             project = next((row for row in settings["projects"] if row["id"] == key), None)
             if project is None:
@@ -765,21 +790,13 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 choice = body.get("delivery_check", "")
                 if choice not in {"", "delivered", "absent"}:
                     raise ValueError("Choose the observed briefing delivery status.")
-                desktop = WindowsDesktop(lambda _: "")
                 with desktop_lock(config.with_suffix(".setup.lock")):
                     current = json.loads(config.read_text(encoding="utf-8-sig"))
                     target = next((row for row in current["projects"] if row["id"] == key), None)
                     if target is None:
                         raise ValueError("Project is no longer configured.")
-                    setup_delivered = read_json(chat_plan.request_file(root, key), {}).get("state") in {
-                        "submitted", "draft", "unavailable", "briefed", "private_issue_needed", "invalid",
-                    }
-                    result = router.start_with_briefing(
-                        key, lambda url: desktop.send_text(
-                            url, startup_prompt(target, setup_delivered=setup_delivered), require_active=True),
-                        confirmed=choice == "delivered", checked_unsent=choice == "absent",
-                    )
-                return {"delivery": result.value}
+                    result = complete_project_setup(router, target, read_json(chat_plan.request_file(root, key), {}), choice)
+                return {"delivery": result}
             if self.path == "/api/handover/retry":
                 router.retry_handover(key)
             elif self.path == "/api/review/retry":
@@ -794,29 +811,33 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
             operation = body.get("operation")
             if operation not in {"request", "preview", "approve"}:
                 raise ValueError("Choose a chat plan action.")
-            with desktop_lock(config.with_suffix(".setup.lock")), desktop_lock(router.lock_path):
-                current = json.loads(config.read_text(encoding="utf-8-sig"))
-                target = next((row for row in current["projects"] if row["id"] == key), None)
-                if (target is None or target.get("approved_readonly_plan") or not target.get("receipts")
-                        or not router.can_load_initial_plan(key)
-                        or not router.has_conversation_binding(key, target["conversation_url"])):
-                    raise ValueError("The linked project must be on its initial hold to request or approve a plan.")
-                if operation == "request":
-                    chat_plan.send_request(path, target, GitHubReader(), WindowsDesktop(lambda _: ""),
-                                           checked_unsent=body.get("checked_unsent") is True)
-                    return {}
-                record = read_json(path, {})
-                if record.get("state") != "draft":
-                    raise ValueError("There is no plan from the linked chat to review yet.")
-                if operation == "preview":
-                    draft = dict(target)
-                    apply_plan_settings(draft, record["payload"])
-                    return {"tasks": plan_preview(draft), "request_id": record["request_id"]}
-                if body.get("request_id") != record["request_id"]:
-                    raise ValueError("The draft changed. Open it again before approving.")
-                apply_plan_settings(target, record["payload"])
-                atomic_write_json(config, current)
-                return {"approved": True}
+            setup_lock = config.with_suffix(".setup.lock")
+            # Keep the registered setup stable through approval and activation.
+            with desktop_lock(setup_lock):
+                with desktop_lock(router.lock_path):
+                    current = json.loads(config.read_text(encoding="utf-8-sig"))
+                    target = next((row for row in current["projects"] if row["id"] == key), None)
+                    if (target is None or target.get("approved_readonly_plan") or not target.get("receipts")
+                            or not router.can_load_initial_plan(key)
+                            or not router.has_conversation_binding(key, target["conversation_url"])):
+                        raise ValueError("The linked project must be on its initial hold to request or approve a plan.")
+                    if operation == "request":
+                        chat_plan.send_request(path, target, GitHubReader(), WindowsDesktop(lambda _: ""),
+                                               checked_unsent=body.get("checked_unsent") is True)
+                        return {}
+                    record = read_json(path, {})
+                    if record.get("state") != "draft":
+                        raise ValueError("There is no plan from the linked chat to review yet.")
+                    if operation == "preview":
+                        draft = dict(target)
+                        apply_plan_settings(draft, record["payload"])
+                        return {"tasks": plan_preview(draft), "request_id": record["request_id"]}
+                    if body.get("request_id") != record["request_id"]:
+                        raise ValueError("The draft changed. Open it again before approving.")
+                    apply_plan_settings(target, record["payload"])
+                    target["chat_plan_approval"] = record["request_id"]
+                    atomic_write_json(config, current)
+                return {"delivery": complete_project_setup(router, target, record)}
 
         def _send(self, status, mime, body):
             self.send_response(status)

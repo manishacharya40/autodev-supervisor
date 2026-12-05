@@ -14,21 +14,28 @@
       <div><h1>All projects</h1><p id="count">Loading project state…</p></div>
       <p id="updated" role="status"></p>
     </div>
-    <nav id="global-controls" class="controls" aria-label="All project controls" hidden></nav>
-    <nav class="controls project-actions" aria-label="Project setup">
-      <button type="button" id="add-project">Add project</button>
-      <button type="button" id="export-projects">Export projects</button>
-      <button type="button" id="import-projects">Import projects</button>
-      <button type="button" id="check-setup">Check setup</button>
-      <button type="button" id="resource-settings">Resources</button>
-      <button type="button" id="phone-alert-settings">Phone alerts</button>
-      <button type="button" id="get-help">Get help</button>
-      <button type="button" id="installation-chat-settings" hidden>Link ChatGPT chat</button>
+    <div class="project-actions">
+      <div class="controls">
+        <button type="button" id="add-project">Add project</button>
+        <button type="button" id="installation-chat-settings" hidden>Link ChatGPT chat</button>
+      </div>
+      <details class="dashboard-settings">
+        <summary>Settings</summary>
+        <div class="controls">
+          <button type="button" id="phone-alert-settings">Phone alerts</button>
+          <button type="button" id="check-setup">Check setup</button>
+          <button type="button" id="resource-settings">Worker limits</button>
+          <button type="button" id="export-projects">Export projects</button>
+          <button type="button" id="import-projects">Import projects</button>
+          <button type="button" id="get-help">Get help</button>
+        </div>
+        <nav id="global-controls" class="controls" aria-label="All project controls" hidden></nav>
+        <p id="service-status" class="meta" role="status"></p>
+      </details>
       <input type="file" id="import-file" accept=".zip" hidden>
       <input type="file" id="load-plan-file" accept=".json,application/json" hidden>
-    </nav>
+    </div>
     <p id="control-status" role="status"></p>
-    <p id="service-status" class="meta" role="status"></p>
     <div id="service-recovery" class="controls" hidden></div>
     <section id="installation-verification" aria-label="Installation checks" hidden></section>
     <div class="board" id="board" aria-label="Projects"></div>
@@ -37,7 +44,7 @@
         <h2 id="plan-preview-title">Plan preview</h2>
         <p id="plan-preview-status" role="status"></p>
         <ol id="plan-preview-tasks"></ol>
-        <div class="controls"><button type="button" id="approve-chat-plan" hidden>Approve plan</button><button type="button" id="close-plan-preview">Close</button></div>
+        <div class="controls"><button type="button" id="approve-chat-plan" hidden>Approve and start</button><button type="button" id="close-plan-preview">Close</button></div>
       </div>
     </dialog>
     <dialog id="recovery-dialog" aria-labelledby="recovery-title">
@@ -103,7 +110,7 @@
       <form id="project-form" class="setup-form">
         <h2>Add a project</h2>
         <label>GitHub repository<input name="repository" required placeholder="owner/repository or GitHub URL"></label>
-        <p class="meta">Open the supervisor chat inside its ChatGPT Project. AutoDev links it, finds or creates the checkout, and sets up the review issue. The project stays on hold.</p>
+        <p class="meta">Open the supervisor chat in ChatGPT Classic. AutoDev will ask it for a plan and start after you approve it. If you supply an approved plan below, AutoDev will start when you add the project.</p>
         <details id="project-advanced-settings" class="project-advanced">
           <summary>Advanced settings</summary>
           <label>Existing checkout folder<input name="checkout" placeholder="Detect automatically"></label>
@@ -114,7 +121,7 @@
           <label>Approved plan<textarea name="plan_setup" rows="4" placeholder="Optional AutoDev plan and permissions"></textarea></label>
         </details>
         <p class="form-status" role="status"></p>
-        <div class="controls"><button type="submit">Save project</button><button type="button" data-close>Cancel</button></div>
+        <div class="controls"><button type="submit">Add project</button><button type="button" data-close>Cancel</button></div>
       </form>
     </dialog>
     <dialog id="save-template-dialog" aria-labelledby="save-template-title">
@@ -158,7 +165,8 @@
     </dialog>
     <dialog id="resource-dialog">
       <form class="setup-form">
-        <h2>Worker resources</h2>
+        <h2>Worker limits</h2>
+        <p class="meta">Set how many workers can run at once and how much memory and disk space to keep free.</p>
         <label>Maximum simultaneous workers<input type="number" name="max_workers" min="1" max="16" required></label>
         <label>Minimum free disk space, MB<input type="number" name="min_free_disk_mb" min="0" required></label>
         <label>Minimum free memory, MB<input type="number" name="min_free_memory_mb" min="0" required></label>

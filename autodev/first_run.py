@@ -14,7 +14,7 @@ from uuid import uuid4
 from . import ollama_models, phone_alerts
 from .desktop import WindowsDesktop
 from .github import GitHubReader, TransientGitHubError, _repository
-from .model_failover import atomic_write_json, read_json, safe_message, utc_now
+from .model_failover import ProviderUnavailable, atomic_write_json, read_json, safe_message, utc_now
 from .opencode_models import OpenCodeModels, model_preferences
 from .publication import publish_readonly
 from .routing import COMMIT, ProjectMode, ReviewRouter, conversation_identity
@@ -170,6 +170,8 @@ class Verification:
         try:
             ranking = preferences["rankings"].get("", settings.get("model_preferred", []))
             name = ollama_models.test_generation(ranking)
+        except ProviderUnavailable:
+            self.update("ollama", "unavailable", "No compatible local Ollama model is available.")
         except EXPECTED_ERRORS as exc:
             self.update("ollama", "failed", safe_message(exc))
         else:

@@ -83,7 +83,7 @@ def local_models() -> list[ModelInfo]:
 def test_generation(preferred: list[str]) -> str:
     models = {model.qualified_id: model for model in local_models()}
     if not models:
-        raise ValueError("No installed Ollama model meets the configured fallback requirements.")
+        raise ProviderUnavailable("no_compatible_ollama_model")
     model = next((models[name] for name in preferred if name in models), next(iter(models.values())))
     response = _json_request("/api/generate", {
         "model": model.name, "prompt": "Reply with OK.", "stream": False,
