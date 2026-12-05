@@ -87,6 +87,12 @@ and pass or rejection path. The preview flags unapproved edits, missing
 code checks, and tasks that the plan never reaches. The project card displays
 automatic waits and the next retry time when AutoDev has scheduled one.
 
+Select **Check code task** in the plan preview to verify the local checkout,
+GitHub repository, branch, approved files and test commands. AutoDev repeats
+the readiness check before a fresh code task starts. If a check fails, the
+dashboard explains what needs attention and the scheduler rechecks it after
+you fix the issue. Approved tests run after the worker edits the files.
+
 Use **Save as template** on a configured project, then select the template
 under **Add project**. Review the copied plan and rules and supply the new
 repository, checkout, chat and receipt settings. The template keeps the worker
@@ -174,6 +180,10 @@ operator. The database records these events across restarts. If SQLite
 is temporarily unavailable, the scheduler saves pending history in local
 state and replays it on a later event. The standing worker and review rules
 still decide when a task can run or advance.
+
+Open **Details → Download run report** to save a Markdown summary of the
+project's reviews, corrections, waits and blockers. GitHub links point to
+the receipt comments AutoDev recorded for that project.
 
 An unexpected project scheduler exit gets up to three restart attempts
 with delays of 2, 4 and 8 seconds. Restarts check the existing task checkpoint.

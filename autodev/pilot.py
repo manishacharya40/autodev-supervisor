@@ -15,6 +15,7 @@ import time
 from uuid import uuid4
 
 from .browser_review import BrowserReview
+from .code_preflight import code_policy
 from .desktop import WindowsDesktop
 from .github import Evidence, GitHubReader, IssueReceiptReader, TruncatedReceiptBinding, _safe_path
 from .handover import HandoverService
@@ -24,7 +25,7 @@ from .publication import publish_readonly
 from .resources import resource_blocker, resource_policy
 from .routing import Delivery, ProjectMode, ReviewRouter, chatgpt_project_identity, conversation_identity, desktop_lock
 from .standing import StandingPlan
-from .worker import WorkerRunner, WorkerTask
+from .worker import CodePreflightError, WorkerRunner, WorkerTask
 
 DIAGNOSIS_STATES = {"failed", "crashed", "interrupted", "evidence_missing"}
 
@@ -435,12 +436,21 @@ class Pilot:
                     else:
                         job = {**entry, "publish_readonly": True, "publish_worker_answer": True,
                                "require_worker_report": True}
-                        task, models, publisher = self._worker_job(key, job, standing=True)
-                        report({"standing_plan": {"project": key, "task": task.task_id, "state": "dispatching"}})
-                        result = runner.execute(task, models, publish=publisher)
-                        if result.status in DIAGNOSIS_STATES and (
-                                result.reason != "operator_stop_needs_reconciliation"):
-                            self._queue_diagnosis(result)
+                        try:
+                            task, models, publisher = self._worker_job(key, job, standing=True)
+                            if not isinstance(reported, tuple) or reported[0] != task.task_id:
+                                report({"standing_plan": {"project": key, "task": task.task_id, "state": "dispatching"}})
+                            result = runner.execute(task, models, publish=publisher)
+                            if result.status in DIAGNOSIS_STATES and (
+                                    result.reason != "operator_stop_needs_reconciliation"):
+                                self._queue_diagnosis(result)
+                        except CodePreflightError as exc:
+                            condition = (active_task, str(exc))
+                            if reported != condition:
+                                report({"standing_plan": {"project": key, "task": active_task,
+                                                          "state": "code_preflight_blocked", "reason": str(exc)}})
+                                reported = condition
+                            result = None
                     database_waits = 0
                 finally:
                     slots.release()
@@ -500,25 +510,6 @@ class Pilot:
                              "raw_worker_logs": "retained locally, not sent"}, sort_keys=True)
         return self.router.enqueue(task.project_id, task.task_id, task.repository, "", failure=notice)
 
-    @staticmethod
-    def _publication_paths(project: dict, job: dict) -> tuple[str, ...]:
-        allowed = project.get("approved_code_paths", [])
-        requested = job.get("publish_paths", [])
-        if (not isinstance(allowed, list) or not isinstance(requested, list)
-                or any(not isinstance(path, str) or _safe_path(path) != path for path in allowed + requested)):
-            raise ValueError("Publication paths must be exact relative file names")
-        if requested and (project.get("publish_changes") is not True or not set(requested).issubset(allowed)):
-            raise ValueError("The job requests code publication outside the approved project policy")
-        if requested and project.get("allow_dynamic_code_corrections") is True:
-            reserved = project["evidence_root"].casefold()
-            if (not project.get("approved_checks") or any(
-                    not re.fullmatch(r"[A-Za-z0-9_. /-]+", path)
-                    or ".git" in path.casefold().split("/")
-                    or path.casefold() == reserved or path.casefold().startswith(reserved + "/")
-                    for path in requested)):
-                raise ValueError("Automated code correction needs literal source paths and approved checks")
-        return tuple(sorted(set(requested)))
-
     def _worker_job(self, key: str, job: dict, *, standing: bool = False):
         project = self.projects[key]
         required = project.get("required_source_paths", [])
@@ -527,13 +518,9 @@ class Pilot:
             raise ValueError("Required source paths must be exact project-relative file names")
         config = project["opencode"]
         publish_evidence = project.get("publish_readonly") is True and job.get("publish_readonly") is True
-        paths = self._publication_paths(project, job)
+        paths, checks = code_policy(project, job)
         if paths and not publish_evidence:
-            raise ValueError("Code publication requires evidence publication")
-        checks = project.get("approved_checks", []) if paths else []
-        if (not isinstance(checks, list) or any(not isinstance(command, list) or not command
-                or any(not isinstance(arg, str) or not arg for arg in command) for command in checks)):
-            raise ValueError("Approved checks must be argument arrays")
+            raise CodePreflightError("Enable evidence publication for this code task.")
         repair_paths = paths if standing and project.get("allow_dynamic_code_corrections") is True else ()
         carry_from = job.get("carry_from") if standing else None
         if carry_from and not repair_paths:
@@ -561,7 +548,7 @@ class Pilot:
             def publisher(completed, folder):
                 publish_readonly(completed, folder, project["evidence_root"], self.router, self.github,
                                  include_answer=include_answer, approved_paths=paths,
-                                 checks=tuple(tuple(command) for command in checks))
+                                 checks=checks)
         return task, models, publisher
 
     def work(self, queue: Path, max_workers: int) -> list[dict]:
@@ -576,7 +563,11 @@ class Pilot:
                 skipped.append({"project": key, "task": job["task_id"], "status": "blocked",
                                 "reason": "project_not_registered_or_paused"})
                 continue
-            task, models, publisher = self._worker_job(key, job)
+            try:
+                task, models, publisher = self._worker_job(key, job)
+            except CodePreflightError as exc:
+                skipped.append({"project": key, "task": job["task_id"], "status": "blocked", "reason": str(exc)})
+                continue
             batch.append((task, models))
             if publisher:
                 publishers[key] = publisher

@@ -3,6 +3,11 @@
 from datetime import UTC, datetime
 
 GUIDES = {
+    "code_preflight": (
+        "The code task is waiting for a preflight check",
+        "Open Details for the blocked check. AutoDev checks again before starting the worker.",
+        None,
+    ),
     "checkout_missing": (
         "The project folder is missing",
         "AutoDev cannot open the project's local checkout. Restore the published branch from GitHub.",
@@ -104,6 +109,7 @@ PLAN_STATES = DECISION_STATES | WORKER_STATES | {
     "paused", "stopped", "low_free_storage", "low_free_memory", "free_memory_could_not_be_verified",
     "dispatching", "publication_wait", "worker_recovery_wait", "review_queued", "review_pending",
     "worker_capacity_wait", "database_retry", "scheduler_retry", "supervisor_handover", "plan_complete",
+    "code_preflight_blocked",
 }
 
 
@@ -147,6 +153,8 @@ def project_issue(project: dict) -> dict | None:
         return guide("review_receipt")
     dispatch = project.get("dispatch") or {}
     state = dispatch.get("state")
+    if state == "code_preflight_blocked":
+        return guide("code_preflight")
     if state in {"low_free_storage", "low_free_memory", "free_memory_could_not_be_verified"}:
         return guide(state)
     if state in DECISION_STATES:

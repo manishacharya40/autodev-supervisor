@@ -572,6 +572,28 @@ async function openPlanPreview(project) {
         criteria.append(...task.criteria.map(value => node("li", value)));
         item.append(node("p", "Acceptance criteria"), criteria);
       }
+      if (task.paths.length) {
+        const controls = node("div", null, "controls");
+        const check = node("button", "Check code task");
+        check.type = "button";
+        const result = node("p", null, "meta");
+        result.setAttribute("role", "status");
+        controls.append(check);
+        check.addEventListener("click", async () => {
+          check.disabled = true;
+          result.textContent = "Checking the code task…";
+          try {
+            const reply = await request("/api/code-preflight", {project:project.id, task:task.id});
+            const {ready, message} = await reply.json();
+            result.textContent = ready ? `${message} The test commands will run after the edit.` : message;
+          } catch (error) {
+            result.textContent = error.message;
+          } finally {
+            check.disabled = false;
+          }
+        });
+        item.append(controls, result);
+      }
       item.append(
         node("p", task.on_pass ? `After a pass, continue to ${task.on_pass}.` : "After a pass, finish the plan."),
         node("p", task.on_reject ? `After a rejection, continue to ${task.on_reject}.`
@@ -819,6 +841,28 @@ function renderProject(project, open) {
   details.dataset.project = project.id;
   details.open = open.has(project.id);
   details.append(node("summary", "Details"));
+  const reportControls = node("div", null, "controls");
+  const report = node("button", "Download run report");
+  report.type = "button";
+  reportControls.append(report);
+  details.append(reportControls);
+  report.addEventListener("click", async () => {
+    report.disabled = true;
+    try {
+      const response = await request("/api/run-report", {project:project.id});
+      const {report: text} = await response.json();
+      const url = URL.createObjectURL(new Blob([text], {type:"text/markdown"}));
+      const link = node("a");
+      link.href = url;
+      link.download = `${project.id}-run-report.md`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      controlStatus.textContent = error.message;
+    } finally {
+      report.disabled = false;
+    }
+  });
   const link = node("a", "Open ChatGPT conversation");
   link.href = project.conversation_url;
   link.target = "_blank";

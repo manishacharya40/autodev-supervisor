@@ -291,6 +291,38 @@ def _check_checkout(task: WorkerTask, state: Path) -> Path:
     return path
 
 
+class CodePreflightError(ValueError):
+    """An approved code task could not pass its pre-launch checks."""
+
+
+def check_code_checkout(task: WorkerTask, state: Path) -> Path:
+    if not task.checkout.is_dir():
+        raise CodePreflightError("Restore or select the project checkout before starting this code task.")
+    try:
+        path = _check_checkout(task, state.resolve())
+        for approved in task.checkpoint_paths:
+            item = path / approved
+            if item.resolve() != item or item.is_dir():
+                raise ValueError("Approved edits must point to exact files in the checkout.")
+        return path
+    except (ValueError, RuntimeError) as exc:
+        raise CodePreflightError(str(exc)) from None
+    except (OSError, subprocess.SubprocessError):
+        raise CodePreflightError("Check that Git can open the checkout with its registered remote and branch.") from None
+
+
+def check_clean_code_checkout(path: Path) -> None:
+    try:
+        index = _git(path, "ls-files", "-v", "-z", strip=False)
+        dirty = _git(path, "status", "--porcelain")
+    except (OSError, subprocess.SubprocessError):
+        raise CodePreflightError("Git could not verify that the project checkout is clean.") from None
+    if any(row[0] == "S" or row[0].islower() for row in index.split("\0") if row):
+        raise CodePreflightError("Git is hiding some tracked files from change detection. Check the project checkout.")
+    if dirty:
+        raise CodePreflightError("The checkout has existing edits. Save those edits or use a clean checkout first.")
+
+
 class OperatorStopped(Exception):
     pass
 
@@ -423,7 +455,8 @@ class WorkerRunner:
         if task.carry_from is not None and (
                 not TASK.fullmatch(task.carry_from) or task.carry_from == task.task_id or not task.repair_paths):
             raise ValueError("Invalid draft source task")
-        path = _check_checkout(task, self.state_dir)
+        path = (check_code_checkout(task, self.state_dir) if task.checkpoint_paths
+                else _check_checkout(task, self.state_dir))
         project = self.state_dir / task.project_id
         folder = project / task.task_id
         folder.mkdir(parents=True, exist_ok=True)
@@ -584,6 +617,8 @@ class WorkerRunner:
         waiting_draft = None
         admitted_generation = self.stop_generation(task.project_id) if task.repair_paths else None
         if old is None:
+            if task.checkpoint_paths and task.carry_from is None:
+                check_clean_code_checkout(path)
             if task.carry_from is not None:
                 waiting_draft = self._verify_previous_draft(task, folder, identity, admitted_generation)
             elif task.repair_paths:
@@ -591,7 +626,7 @@ class WorkerRunner:
                 if draft["files"]:
                     raise ValueError("A new task needs a clean pilot worktree")
                 waiting_draft = {**draft, "stop_generation": admitted_generation}
-            elif _git(path, "status", "--porcelain"):
+            elif not task.checkpoint_paths and _git(path, "status", "--porcelain"):
                 raise ValueError("A new task needs a clean pilot worktree")
         elif task.repair_paths and old["status"] in {"provider_wait", "switching_models"}:
             current = _draft_snapshot(task, head)

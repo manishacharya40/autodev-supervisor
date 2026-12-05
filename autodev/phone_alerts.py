@@ -24,6 +24,7 @@ WAIT_BEFORE_REMINDER = 120
 TEST_MESSAGE = "This is a test of AutoDev operator alerts."
 
 PLAN_ACTIONS = {
+    "code_preflight_blocked": "A code task is waiting for its preflight. Open AutoDev Details to see what needs attention.",
     "blocked": "The scheduler stopped. Open AutoDev Details to see the blocker.",
     "review_withheld": "A supervisor withheld approval. Check AutoDev Details for the review.",
     "correction_limit_exhausted": "Automatic corrections are exhausted. Check AutoDev Details.",

@@ -17,6 +17,7 @@ import zipfile
 
 from . import first_run, phone_alerts, recovery
 from .canvas import conversation_status
+from .code_preflight import inspect as inspect_code_task
 from .desktop import WindowsDesktop
 from .github import GitHubReader, IssueReceiptReader, _repository, _safe_path
 from .handover import HandoverService
@@ -25,6 +26,7 @@ from .opencode_models import OpenCodeModels, model_preferences, model_preference
 from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
 from .project_templates import ProjectTemplates, project_model_defaults
 from .resources import resource_policy
+from .run_report import build_report
 from .routing import (
     CONTROL_TRANSITIONS, ProjectMode, ReviewRouter, TASK, chatgpt_project_identity, conversation_identity,
     desktop_lock,
@@ -293,7 +295,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                      "/api/model-options", "/api/model-preferences", "/api/chatgpt-project", "/api/backup-chats",
                      "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat",
                      "/api/diagnostics", "/api/support/send", "/api/supervisor/start", "/api/plan-preview", "/api/saved-edits",
-                     "/api/project-templates"}
+                     "/api/project-templates", "/api/code-preflight", "/api/run-report"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -616,6 +618,18 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 raise ValueError("Project is not configured.")
             if self.path == "/api/plan-preview":
                 return {"tasks": plan_preview(project)}
+            if self.path == "/api/code-preflight":
+                task = next((entry for entry in project.get("approved_readonly_plan", [])
+                             if entry["task_id"] == body.get("task")), None)
+                if task is None:
+                    raise ValueError("Choose a task from the approved plan.")
+                return inspect_code_task(project, task, config.parent, root / "workers")
+            if self.path == "/api/run-report":
+                current = snapshot(config, include_canvas=False, phone_settings_data=alerts_data)
+                row = next((p for p in current["projects"] if p["id"] == key), None)
+                if row is None:
+                    raise ValueError("Project is no longer configured.")
+                return {"report": build_report(root / "reviews.sqlite3", current, row)}
             router = ReviewRouter(root / "reviews.sqlite3")
             if self.path == "/api/supervisor/start":
                 choice = body.get("delivery_check", "")
