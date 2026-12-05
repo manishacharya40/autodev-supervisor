@@ -25,7 +25,9 @@ from .model_failover import atomic_write_json, moment, read_json
 from .opencode_models import OpenCodeModels, model_preferences, model_preferences_file, validate_ranking
 from .portable import MAX_ARCHIVE, export_projects, import_projects, restore_checkout
 from .project_templates import ProjectTemplates, project_model_defaults
-from .repository_setup import desktop_checkout, prepare_checkout, prepare_receipt_issue, verified_receipt_identity
+from .repository_setup import (
+    checkout_branch, desktop_checkout, find_checkout, prepare_checkout, prepare_receipt_issue, verified_receipt_identity,
+)
 from .resources import resource_policy
 from .run_report import build_report
 from .routing import (
@@ -562,7 +564,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                 default_key = repo_name if repo_name[0].isalnum() else f"project-{repo_name}"
                 key = body.get("id", "").strip() or default_key
                 if not TASK.fullmatch(key):
-                    raise ValueError("Enter a valid project ID in Advanced settings.")
+                    raise ValueError("The repository name could not be used as an AutoDev project ID.")
                 conversation = body.get("conversation_url", "").strip()
                 if not conversation:
                     try:
@@ -572,14 +574,32 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                         raise ValueError("Open the supervisor conversation inside its ChatGPT Project and try again.") from exc
                 project_path, _ = conversation_identity(conversation)
-                checkout_text = body.get("checkout", "")
-                managed = not checkout_text.strip()
-                checkout = desktop_checkout(key) if managed else Path(checkout_text.strip())
+                checkout_text = body.get("checkout", "").strip()
+                requested_branch = body.get("branch", "").strip()
+                managed = not checkout_text
+                checkout = desktop_checkout(key) if managed else Path(checkout_text)
                 if not checkout.is_absolute() or checkout.resolve().is_relative_to(root) or root.is_relative_to(checkout.resolve()):
                     raise ValueError("Choose an absolute checkout path outside AutoDev state.")
                 if managed and checkout.resolve() != checkout:
                     raise ValueError("AutoDev's managed checkout path points to another folder.")
-                branch = _safe_path(body.get("branch", "").strip() or "development")
+                existing = find_checkout(repository, checkout, requested_branch) if managed else None
+                if existing:
+                    checkout, current_branch = existing
+                    if checkout.is_relative_to(root) or root.is_relative_to(checkout):
+                        raise ValueError("The existing checkout must be outside AutoDev state.")
+                elif checkout.exists():
+                    current_branch = checkout_branch(checkout.resolve(), repository)
+                    if current_branch is None:
+                        raise ValueError("Choose a Git checkout for the selected repository or leave the folder blank.")
+                else:
+                    current_branch = None
+                if current_branch == "":
+                    raise ValueError("The existing checkout has no branch selected. Open it on a development branch first.")
+                if requested_branch and current_branch is not None and current_branch != requested_branch:
+                    raise ValueError("The existing checkout is on a different branch. Check Advanced settings.")
+                if not requested_branch and current_branch and current_branch.casefold() in {"main", "master"}:
+                    raise ValueError("The existing checkout is on the main branch. Select a checkout on a development branch.")
+                branch = _safe_path(requested_branch or current_branch or "development")
                 receipt_repository = body.get("receipt_repository", "").strip()
                 receipt_fields = [body.get(field) for field in ("receipt_issue", "receipt_author", "receipt_app")]
                 reader = (IssueReceiptReader(_repository(receipt_repository or repository), *receipt_fields)
@@ -595,8 +615,10 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     project["chatgpt_project_url"] = selected
                 elif project_path:
                     project["chatgpt_project_url"] = f"https://chatgpt.com{project_path}/project"
+                template = ProjectTemplates(config.parent).load(body["template"]) if body.get("template") else None
+                default_provider = template["provider"] if template else "opencode"
                 project.update(repository=repository, evidence_root="exchange", brief_before_start=True,
-                               opencode={"provider": body.get("provider", "").strip() or "opencode",
+                               opencode={"provider": body.get("provider", "").strip() or default_provider,
                                          "credential_profile": body.get("credential_profile", "").strip() or "local-open-code",
                                          "settings": {"opencode_executable": executable}})
                 if "plan" in body:
@@ -628,8 +650,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     if not isinstance(body["memory"], dict):
                         raise ValueError("Project memory must be a JSON object.")
                     project["project_memory"] = body["memory"]
-                if body.get("template"):
-                    template = ProjectTemplates(config.parent).load(body["template"])
+                if template:
                     project["initial_model_preferences"] = project_model_defaults(template, project)
                 with desktop_lock(config.with_suffix(".setup.lock")):
                     settings = json.loads(config.read_text(encoding="utf-8-sig"))
@@ -652,7 +673,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                         router.set_backup_chats(key, [])
                     settings["projects"].append(project)
                     atomic_write_json(config, settings)
-                return {"project": key}
+                return {"project": key, "checkout": str(checkout), "reused_checkout": current_branch is not None}
             key = body["project"]
             project = next((row for row in settings["projects"] if row["id"] == key), None)
             if project is None:

@@ -127,14 +127,16 @@ function setupForm(dialog, path, transform) {
     const submits = form.querySelectorAll("button[type=submit]");
     submits.forEach(button => { button.disabled = true; });
     try {
-      await request(path, transform(Object.fromEntries(new FormData(form)), event.submitter));
+      const response = await request(path, transform(Object.fromEntries(new FormData(form)), event.submitter));
+      const project = path === "/api/projects" ? await response.json() : null;
       dialog.close();
       controlStatus.textContent = path === "/api/handover" ? "Handover prepared. Waiting for the new supervisor."
         : path === "/api/project-templates" ? "Template saved."
         : path === "/api/installation-chat" ? "Chat linked. Installation checks will start automatically."
         : path === "/api/resources" ? "Resource settings saved."
         : path === "/api/model-preferences" ? "Model choices saved."
-        : path === "/api/backup-chats" ? "Backup chats saved." : "Project saved on hold. Open the primary chat before starting.";
+        : path === "/api/backup-chats" ? "Backup chats saved."
+        : `Project saved on hold. ${project.reused_checkout ? "Using existing checkout" : "Checkout created"} at ${project.checkout}.`;
       await refresh();
     } catch (error) {
       status.textContent = error.message;
@@ -206,16 +208,16 @@ phoneForm.addEventListener("submit", event => {
   setPhoneAlerts(true);
 });
 phoneDisable.addEventListener("click", () => setPhoneAlerts(false));
-setupForm(projectDialog, "/api/projects", data => {
-  for (const field of ["receipt_issue", "receipt_author", "receipt_app"]) data[field] = Number(data[field]);
-  for (const field of ["plan", "memory", "code_policy"]) {
-    if (data[field].trim()) data[field] = JSON.parse(data[field]);
-    else delete data[field];
+const projectPlanFields = ["plan", "code_policy", "memory", "publish_worker_answer",
+  "allow_dynamic_readonly_corrections", "allow_dynamic_code_corrections"];
+setupForm(projectDialog, "/api/projects", ({plan_setup, ...data}) => {
+  if (!plan_setup.trim()) return data;
+  const parsed = JSON.parse(plan_setup);
+  if (Array.isArray(parsed)) return {...data, plan:parsed};
+  if (!parsed || typeof parsed !== "object" || Object.keys(parsed).some(field => !projectPlanFields.includes(field))) {
+    throw new Error("Enter an AutoDev task list or a plan with approved permissions.");
   }
-  data.publish_worker_answer = data.publish_worker_answer === "on";
-  data.create_repository = data.create_repository === "on";
-  data.allow_dynamic_readonly_corrections = data.allow_dynamic_readonly_corrections === "on";
-  data.allow_dynamic_code_corrections = data.allow_dynamic_code_corrections === "on";
+  Object.assign(data, parsed);
   return data;
 });
 setupForm(saveTemplateDialog, "/api/project-templates", data => ({...data, operation:"save"}));
@@ -252,15 +254,9 @@ templatePicker.addEventListener("change", async () => {
     const template = templateId
       ? await (await request("/api/project-templates", {operation:"load", template:templateId})).json()
       : {};
-    for (const field of ["plan", "code_policy"]) {
-      const value = template[field];
-      projectForm.elements[field].value = value?.length || (value && !Array.isArray(value))
-        ? JSON.stringify(value, null, 2) : "";
-    }
-    for (const field of ["publish_worker_answer", "allow_dynamic_readonly_corrections", "allow_dynamic_code_corrections"]) {
-      projectForm.elements[field].checked = Boolean(template[field]);
-    }
-    projectForm.elements.provider.value = template.provider ?? projectForm.elements.provider.defaultValue;
+    const plan = Object.fromEntries(projectPlanFields.filter(field => field in template
+      && (field !== "plan" || template.plan.length)).map(field => [field, template[field]]));
+    projectForm.elements.plan_setup.value = templateId ? JSON.stringify(plan, null, 2) : "";
     appliedTemplate = templateId;
     feedback.textContent = templateId ? "Review the loaded plan and rules before saving this project." : "";
   } catch (error) {
@@ -269,23 +265,6 @@ templatePicker.addEventListener("change", async () => {
   } finally {
     templatePicker.disabled = false;
     saveProject.disabled = false;
-  }
-});
-document.querySelector("#detect-chatgpt-project").addEventListener("click", async event => {
-  const button = event.currentTarget;
-  const form = projectDialog.querySelector("form");
-  const status = form.querySelector(".form-status");
-  button.disabled = true;
-  try {
-    const response = await request("/api/chatgpt-project", {});
-    const data = await response.json();
-    form.elements.chatgpt_project_url.value = data.chatgpt_project_url;
-    form.elements.conversation_url.value = data.conversation_url;
-    status.textContent = "ChatGPT Project and review chat selected.";
-  } catch (error) {
-    status.textContent = error.message;
-  } finally {
-    button.disabled = false;
   }
 });
 setupForm(handoverDialog, "/api/handover", data => data);

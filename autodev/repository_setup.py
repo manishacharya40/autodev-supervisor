@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from . import first_run
 from .github import IssueReceiptReader
 from .routing import ReviewRouter
+from .worker import _origin_repository
 
 GIT = ("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
 
@@ -53,6 +54,48 @@ def desktop_checkout(project: str) -> Path:
     return desktop.resolve() / "AutoDev Projects" / project
 
 
+def checkout_branch(path: Path, repository: str) -> str | None:
+    if not (path / ".git").exists():
+        return None
+    message = "AutoDev could not verify the existing Git checkout."
+    origin = _run((*GIT, "config", "--get", "remote.origin.url"), message, cwd=path, allow_failure=True)
+    try:
+        matches = not origin.returncode and _origin_repository(origin.stdout.strip()) == repository
+    except ValueError:
+        matches = False
+    if not matches:
+        return None
+    top = _run((*GIT, "rev-parse", "--show-toplevel"), message, cwd=path).stdout.strip()
+    if Path(top).resolve() != path:
+        return None
+    return _run((*GIT, "branch", "--show-current"), message, cwd=path).stdout.strip()
+
+
+def find_checkout(repository: str, managed: Path, branch: str) -> tuple[Path, str] | None:
+    """Look for a uniquely matching checkout in the user's usual project folders."""
+    home = Path.home().resolve()
+    desktop = managed.parent.parent
+    name = repository.rsplit("/", 1)[1]
+    roots = (home, desktop, home / "Documents", home / "Downloads", home / "source" / "repos")
+    candidates = [managed]
+    for root in dict.fromkeys(roots):
+        candidates.append(root / name)
+        candidates.extend(root.glob(f"*/{name}"))
+    resolved = {path.resolve() for path in candidates if (path / ".git").exists()}
+    matches = []
+    for path in sorted(resolved):
+        if not (path.is_relative_to(home) or path.is_relative_to(desktop)):
+            continue
+        current_branch = checkout_branch(path, repository)
+        if current_branch is not None:
+            matches.append((path, current_branch))
+    if branch and len(matches) > 1:
+        matches = [match for match in matches if match[1] == branch] or matches
+    if len(matches) > 1:
+        raise ValueError("More than one local checkout matches. Choose Existing checkout folder in Advanced settings.")
+    return matches[0] if matches else None
+
+
 def verified_receipt_identity(data: Path) -> tuple[int, int, str]:
     database = data / first_run.STATE / "reviews.sqlite3"
     if database.is_file():
@@ -67,7 +110,7 @@ def verified_receipt_identity(data: Path) -> tuple[int, int, str]:
                 if identity["id"] != int(author):
                     raise ValueError("Use the same GitHub CLI account that passed the installation review.")
                 return int(author), int(app), identity["login"]
-    raise ValueError("Complete the ChatGPT installation review or enter verified receipt settings in Advanced settings.")
+    raise ValueError("Complete the ChatGPT installation review so AutoDev can set up the review issue.")
 
 
 def prepare_receipt_issue(repository: str, project: str, identity: tuple[int, int, str]) -> IssueReceiptReader:
@@ -91,12 +134,8 @@ def prepare_checkout(repository: str, branch: str, destination: Path, *, create_
     _run((*GIT, "check-ref-format", "--branch", branch), "Enter a valid development branch name.")
     remote = f"https://github.com/{repository}.git"
     if destination.exists():
-        message = "The checkout folder already exists and does not match this repository and branch."
-        head = _run((*GIT, "symbolic-ref", "--short", "HEAD"), message, cwd=destination).stdout.strip()
-        origin = _run((*GIT, "config", "--get", "remote.origin.url"), message, cwd=destination).stdout.strip()
-        top = _run((*GIT, "rev-parse", "--show-toplevel"), message, cwd=destination).stdout.strip()
-        if head != branch or origin.casefold() != remote.casefold() or Path(top).resolve() != destination:
-            raise ValueError(message)
+        if checkout_branch(destination, repository) != branch:
+            raise ValueError("The checkout folder already exists and does not match this repository and branch.")
         if create_repository:
             _ensure_private_repository(repository)
         return

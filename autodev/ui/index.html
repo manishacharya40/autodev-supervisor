@@ -102,33 +102,15 @@
       <form id="project-form" class="setup-form">
         <h2>Add a project</h2>
         <label>GitHub repository<input name="repository" required placeholder="owner/repository or GitHub URL"></label>
-        <p class="meta">Open the supervisor chat inside its ChatGPT Project. Saving links the open chat, prepares the checkout on your Desktop, and sets up the review issue. The project stays on hold.</p>
+        <p class="meta">Open the supervisor chat inside its ChatGPT Project. AutoDev links it, finds or creates the checkout, and sets up the review issue. The project stays on hold.</p>
         <details id="project-advanced-settings" class="project-advanced">
-        <summary>Advanced settings</summary>
-        <label id="template-picker-row" hidden>Project template
-          <select name="template"><option value="">No template</option></select>
-        </label>
-        <label>Name<input name="name"></label>
-        <label>Project ID<input name="id" pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"></label>
-        <label class="check-row"><input type="checkbox" name="create_repository"> Create a private GitHub repository</label>
-        <label>Development branch<input name="branch" value="development"></label>
-        <label>Local checkout folder<input name="checkout" placeholder="AutoDev manages this if left blank"></label>
-        <button type="button" id="detect-chatgpt-project">Use open ChatGPT Project</button>
-        <label>ChatGPT Project URL<input type="url" name="chatgpt_project_url"></label>
-        <label>ChatGPT review conversation URL<input type="url" name="conversation_url"></label>
-        <label>Receipt repository<input name="receipt_repository"></label>
-        <label>Receipt issue number<input type="number" name="receipt_issue" min="1"></label>
-        <label>Verified GitHub author ID<input type="number" name="receipt_author" min="1"></label>
-        <label>Verified GitHub app ID<input type="number" name="receipt_app" min="1"></label>
-        <label>OpenCode executable path<input name="executable"></label>
-        <label>Provider<input name="provider" value="opencode"></label>
-        <label>Credential profile<input name="credential_profile" value="local-open-code"></label>
-        <label>Approved plan JSON<textarea name="plan" rows="4" placeholder="Optional"></textarea></label>
-        <label class="check-row"><input type="checkbox" name="publish_worker_answer"> Include approved worker answers in GitHub evidence</label>
-        <label class="check-row"><input type="checkbox" name="allow_dynamic_readonly_corrections"> Allow ChatGPT to propose up to two read-only corrections per approved task</label>
-        <label class="check-row"><input type="checkbox" name="allow_dynamic_code_corrections"> Allow up to two code corrections within each task’s approved files</label>
-        <label>Project record JSON<textarea name="memory" rows="3" placeholder="Requirements, decisions and approvals"></textarea></label>
-        <label>Code publication policy JSON<textarea name="code_policy" rows="3" placeholder="Optional exact paths and approved checks"></textarea></label>
+          <summary>Advanced settings</summary>
+          <label>Existing checkout folder<input name="checkout" placeholder="Detect automatically"></label>
+          <label>Development branch<input name="branch" placeholder="Use the existing branch or create development"></label>
+          <label id="template-picker-row" hidden>Project template
+            <select name="template"><option value="">No template</option></select>
+          </label>
+          <label>Approved plan<textarea name="plan_setup" rows="4" placeholder="Optional AutoDev plan and permissions"></textarea></label>
         </details>
         <p class="form-status" role="status"></p>
         <div class="controls"><button type="submit">Save project</button><button type="button" data-close>Cancel</button></div>
