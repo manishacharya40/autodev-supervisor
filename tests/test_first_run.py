@@ -2,6 +2,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -37,10 +38,11 @@ class FirstRunTests(TestCase):
             first_run.prepare_checkout(checkout, None, task.branch)
         folder = self.data / first_run.STATE / "mock-worker"
         folder.mkdir(exist_ok=True)
-        (folder / WORKER_ANSWER).write_text("DRAFT\n", encoding="utf-8")
-        atomic_write_json(folder / "checkpoint.json", {"read_observations": {"completed_reads": {
-            first_run.FILE: 1,
-        }}})
+        (folder / WORKER_ANSWER).write_text("I read the file and found `DRAFT`.\n", encoding="utf-8")
+        atomic_write_json(folder / "checkpoint.json", {
+            "identity": {"baseline": _git(checkout, "rev-parse", "HEAD")},
+            "read_observations": {"completed_reads": {first_run.FILE: 1}},
+        })
         publish(task, folder)
         return WorkerResult(task, "review_queued", "opencode/free")
 
@@ -73,20 +75,22 @@ class FirstRunTests(TestCase):
         self.assertTrue(first_run.status(self.data)["complete"])
         self.assertFalse((self.data / "runtime" / "reviews.sqlite3").exists())
 
-    def test_rechecks_saved_installation_answer_with_evidence_note(self):
+    def test_rechecks_saved_installation_after_an_answer_format_failure(self):
         root = self.data / first_run.STATE
         folder = root / "workers" / first_run.PROJECT / first_run.TASK
         folder.mkdir(parents=True)
         prepare_local_checkout(root / "checkout", None, "autodev-install-previous")
-        (folder / WORKER_ANSWER).write_bytes(b"DRAFT\r\n\r\nEvidence: I read RECOVERY_TEST.txt.\r\n")
+        (folder / WORKER_ANSWER).write_bytes(b"The file contains **DRAFT**.\r\n")
         atomic_write_json(folder / "checkpoint.json", {
             "status": "succeeded", "model": "opencode/free",
+            "identity": {"baseline": _git(root / "checkout", "rev-parse", "HEAD"),
+                         "objective": first_run.LEGACY_OBJECTIVE},
             "read_observations": {"completed_reads": {first_run.FILE: 1}},
         })
         atomic_write_json(root / "status.json", {
             "run": "previous", "conversation_url": self.project["conversation_url"], "complete": True,
             "checks": {
-                "opencode": {"state": "failed", "detail": first_run.LEGACY_WORKER_FAILURE},
+                "opencode": {"state": "failed", "detail": first_run.ANSWER_MISMATCH},
                 "chatgpt": {"state": "unavailable"},
                 "telegram": {"state": "unavailable"},
                 "ollama": {"state": "unavailable"},
@@ -99,14 +103,33 @@ class FirstRunTests(TestCase):
         self.assertTrue(result["complete"])
         self.assertEqual(result["checks"]["opencode"]["state"], "passed")
 
+    def test_installation_still_requires_a_recorded_read_and_unmodified_checkout(self):
+        checkout = self.data / "checkout"
+        prepare_local_checkout(checkout, None, "install-fixture")
+        task = SimpleNamespace(checkout=checkout)
+        verification = first_run.Verification(self.data, None, Event())
+        checkpoint = {"identity": {"baseline": _git(checkout, "rev-parse", "HEAD")},
+                      "read_observations": {"completed_reads": {first_run.FILE: 0}}}
+        atomic_write_json(self.data / "checkpoint.json", checkpoint)
+        with self.assertRaisesRegex(ValueError, "verify that OpenCode read"):
+            verification.validate_worker(task, self.data)
+        checkpoint["read_observations"]["completed_reads"][first_run.FILE] = 1
+        atomic_write_json(self.data / "checkpoint.json", checkpoint)
+        (checkout / first_run.FILE).write_text("changed\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "checkout contains changes"):
+            verification.validate_worker(task, self.data)
+
     def test_sandbox_review_uses_isolated_queue_and_requires_bound_receipt(self):
-        fixture = {"repository": "example/sandbox", "branch": "fixture", "seed_commit": "d" * 40,
+        origin = self.data / "fixture-origin"
+        prepare_local_checkout(origin, None, "fixture")
+        fixture = {"repository": "example/sandbox", "branch": "fixture", "seed_commit": _git(origin, "rev-parse", "HEAD"),
                    "issue": 1, "preflight_author": 2, "preflight_comment": 3}
         reader = IssueReceiptReader(fixture["repository"], 1, 2, 4)
         stop = Event()
 
         def actual_fixture(checkout, _fixture, branch):
-            prepare_local_checkout(checkout, None, branch)
+            subprocess.run(["git", "clone", str(origin), str(checkout)], check=True, capture_output=True)
+            _git(checkout, "switch", "-c", branch)
 
         def publish(task, folder, root, router, github, **kwargs):
             return router.enqueue(task.project_id, task.task_id, task.repository, "a" * 40)

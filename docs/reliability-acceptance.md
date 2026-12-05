@@ -103,7 +103,7 @@ Use an isolated Windows data directory and disposable repositories, code folders
 
 The operator installs AutoDev and links the primary and any backup ChatGPT chats. The installer and first-run setup own verification. Once the chats are linked, AutoDev runs the checks automatically on a new laptop and shows each result in the dashboard.
 
-- Run one isolated sandbox task through OpenCode and verify that AutoDev records the corresponding ChatGPT review receipt.
+- Run one isolated sandbox task through OpenCode and verify that AutoDev records the corresponding ChatGPT review receipt. The OpenCode check verifies the recorded successful read, the pinned fixture content, and the unchanged checkout. The worker's prose is retained in the evidence.
 - Send a test alert automatically when an existing Telegram destination is available. Show whether Telegram accepted it. If no destination is configured, show that phone alerts are unavailable.
 - When Ollama fallback is configured, run a small task with the configured model to verify that the new laptop can use it.
 

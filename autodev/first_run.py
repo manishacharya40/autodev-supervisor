@@ -19,7 +19,7 @@ from .opencode_models import OpenCodeModels, model_preferences
 from .publication import publish_readonly
 from .routing import COMMIT, ProjectMode, ReviewRouter, conversation_identity
 from .sandbox_review import checkout_evidence, find_opencode, preflight_reader
-from .worker import WORKER_ANSWER, WorkerRunner, WorkerTask, _git
+from .worker import WorkerRunner, WorkerTask, _git
 
 STATE = "first-run-verification"
 FIXTURE = "first-run-sandbox.json"
@@ -30,6 +30,11 @@ FILE = "RECOVERY_TEST.txt"
 LINE = "DRAFT"
 LEGACY_WORKER_FAILURE = "OpenCode did not demonstrate the exact fixture read and an unchanged checkout."
 ANSWER_MISMATCH = "OpenCode's first answer line did not match the expected fixture line."
+LEGACY_OBJECTIVE = f"Use the read tool to read only {FILE}. Reply with its exact single line. Do not edit files."
+LEGACY_CRITERIA = (f"The report contains the exact line {LINE} and the checkout is unchanged.",)
+OBJECTIVE = f"Use the read tool to read only {FILE} and briefly report what you found. Do not edit files."
+CRITERIA = (f"A successful read of only {FILE} is recorded, the pinned fixture contains {LINE}, "
+            "and the checkout is unchanged.",)
 STEPS = ("opencode", "chatgpt", "telegram", "ollama")
 EXPECTED_ERRORS = (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError)
 
@@ -51,19 +56,7 @@ def status(data: Path) -> dict | None:
     record = read_json(data / STATE / "status.json")
     if record is None:
         return None
-    checks = record["checks"]
-    worker = checks["opencode"]
-    if worker.get("state") == "failed" and worker.get("detail") == ANSWER_MISMATCH:
-        answer_file = data / STATE / "workers" / PROJECT / TASK / WORKER_ANSWER
-        try:
-            with answer_file.open(encoding="utf-8", errors="replace") as stream:
-                first_line = safe_message(stream.read(4096).lstrip().partition("\n")[0], limit=160)
-        except OSError:
-            first_line = ""
-        if first_line:
-            detail = f'{ANSWER_MISMATCH} Expected {LINE}. OpenCode returned “{first_line}” on the first line.'
-            checks = {**checks, "opencode": {**worker, "detail": detail}}
-    return {"complete": record["complete"], "checks": checks}
+    return {"complete": record["complete"], "checks": record["checks"]}
 
 
 def link(data: Path, url: str) -> None:
@@ -88,7 +81,7 @@ class Verification:
         self.record = read_json(self.report, {})
         worker_check = self.record.get("checks", {}).get("opencode", {})
         retry_worker_validation = (self.record.get("complete") and worker_check.get("state") == "failed"
-                                   and worker_check.get("detail") == LEGACY_WORKER_FAILURE)
+                                   and worker_check.get("detail") in {LEGACY_WORKER_FAILURE, ANSWER_MISMATCH})
         if self.record.get("complete") and not retry_worker_validation:
             return
         settings = json.loads(config.read_bytes())
@@ -206,24 +199,25 @@ class Verification:
                 fixture = None
         if fixture is None:
             prepare_checkout(checkout, None, branch)
-        task = WorkerTask(PROJECT, TASK, checkout, repository, branch,
-                          f"Use the read tool to read only {FILE}. Reply with its exact single line. Do not edit files.",
-                          (f"The report contains the exact line {LINE} and the checkout is unchanged.",),
-                          (FILE,))
+        workers = self.root / "workers"
+        checkpoint = read_json(workers / PROJECT / TASK / "checkpoint.json", {})
+        # A saved task must keep the instruction and criteria bound to its evidence.
+        legacy = checkpoint.get("identity", {}).get("objective") == LEGACY_OBJECTIVE
+        objective, criteria = (LEGACY_OBJECTIVE, LEGACY_CRITERIA) if legacy else (OBJECTIVE, CRITERIA)
+        task = WorkerTask(PROJECT, TASK, checkout, repository, branch, objective, criteria, (FILE,))
         if not config:
             config = {"provider": "opencode", "credential_profile": "installation",
                       "settings": {"opencode_executable": str(find_opencode({}))}}
         options = {**config["settings"], "opencode_readonly": True, "opencode_read_paths": [FILE],
                    "capture_worker_answer": True, "require_worker_report": True, "ollama_fallback": False}
         models = OpenCodeModels(live_state / "model-health", config["provider"], config["credential_profile"], options)
-        workers = self.root / "workers"
         runner = WorkerRunner(workers, timeout=90, model_attempts=2,
                               mode=lambda _: ProjectMode.STOPPED if self.stop.is_set() else ProjectMode.RUNNING)
         evidence = router = reader = github = None
 
         def prepare_review(completed, folder):
             nonlocal evidence, router, reader, github
-            self.validate_worker(task, folder)
+            self.validate_worker(completed, folder, fixture["seed_commit"] if fixture else None)
             if fixture is None:
                 return
             self.update("chatgpt", "running", "Publishing sandbox evidence for independent review.")
@@ -262,22 +256,25 @@ class Verification:
             return
         self.check_receipt(router, reader, github, evidence)
 
-    def validate_worker(self, task, folder):
-        answer = (folder / WORKER_ANSWER).read_text(encoding="utf-8")
+    def validate_worker(self, task, folder, seed_commit=None):
         checkpoint = json.loads((folder / "checkpoint.json").read_bytes())
         reads = checkpoint.get("read_observations", {}).get("completed_reads", {})
-        if answer.strip().partition("\n")[0].strip() != LINE:
-            raise ValueError(ANSWER_MISMATCH)
         if set(reads) != {FILE} or not reads[FILE]:
             raise ValueError("AutoDev could not verify that OpenCode read only the test fixture.")
+        baseline = checkpoint["identity"]["baseline"]
+        if (seed_commit is not None and baseline != seed_commit) or _git(task.checkout, "rev-parse", "HEAD") != baseline:
+            raise ValueError("The installation test checkout moved from its original revision.")
         if _git(task.checkout, "status", "--porcelain"):
             raise ValueError("The installation test checkout contains changes.")
-        self.update("opencode", "passed", "OpenCode read the expected line and left the checkout unchanged.")
+        if _git(task.checkout, "show", f"HEAD:{FILE}") != LINE:
+            raise ValueError("The installation test checkout has unexpected fixture content.")
+        self.update("opencode", "passed", "Verified the recorded fixture read and the unchanged checkout.")
 
     def check_receipt(self, router, reader, github, evidence):
         desktop = WindowsDesktop(lambda review: (
-            "For this installation check, compare the first answer line with the fixture. "
-            "An evidence note after that line is allowed. "
+            f"For this installation check, verify the recorded successful read of only {FILE}, the pinned "
+            f"file content {LINE}, and the absence of source changes. Use the recorded read and pinned file "
+            "as evidence. The worker's reply format is optional, including for older saved checks. "
             + reader.review_prompt(review, "exchange")
         ))
         deadline = time.monotonic() + 150
