@@ -612,6 +612,7 @@ function renderProject(project, open) {
   const item = node("article", null, "project");
   const info = node("div");
   info.append(node("h2", project.name), node("p", `${project.repository} · ${project.branch}`, "meta"));
+  if (project.checkout_folder) info.append(node("p", `Checkout folder · ${project.checkout_folder}`, "meta"));
   const waiting = waitingStatus(project);
   if (waiting) {
     const timing = Number.isFinite(waiting.retryAt)

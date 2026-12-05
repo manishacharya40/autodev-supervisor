@@ -79,7 +79,7 @@ verified during first-run setup. AutoDev looks for a matching Git checkout in
 the usual project folders. If it finds one, it uses its current development
 branch. Otherwise it prepares a checkout under **Desktop → AutoDev Projects**
 and creates the development branch when needed. An empty repository receives
-an initial README commit.
+an initial README commit. Each dashboard card shows its checkout folder.
 
 Use **Advanced settings** if you need to choose among local checkouts, set a
 specific branch, or add an approved standing plan. The approved plan field

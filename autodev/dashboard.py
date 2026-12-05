@@ -200,6 +200,7 @@ def snapshot(config: Path, *, include_canvas: bool = True, phone_settings_data: 
             dispatch = json.loads((root / "dispatch" / f"{key}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             dispatch = None
+        checkout_folder = config.parent / project["checkout"] if project.get("checkout") else None
         if include_canvas and project.get("canvas"):
             try:
                 canvas = conversation_status(project["canvas"])
@@ -219,7 +220,8 @@ def snapshot(config: Path, *, include_canvas: bool = True, phone_settings_data: 
             "saved_edits": _saved_edits(root, key),
             "plan": [entry["task_id"] for entry in project.get("approved_readonly_plan", [])],
             "evidence_root": project.get("evidence_root", "exchange"),
-            "checkout_missing": bool(project.get("checkout")) and not (config.parent / project["checkout"]).exists(),
+            "checkout_folder": str(checkout_folder) if checkout_folder is not None else None,
+            "checkout_missing": checkout_folder is not None and not checkout_folder.exists(),
             "receipt_issue": (f"https://github.com/{project['receipts']['repository']}/issues/{project['receipts']['issue']}"
                               if "receipts" in project else None),
         })
@@ -573,7 +575,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                             raise ValueError("Expected a conversation inside a Project.")
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                         raise ValueError("Open the supervisor conversation inside its ChatGPT Project and try again.") from exc
-                project_path, _ = conversation_identity(conversation)
+                project_path, conversation_id = conversation_identity(conversation)
                 checkout_text = body.get("checkout", "").strip()
                 requested_branch = body.get("branch", "").strip()
                 managed = not checkout_text
@@ -654,10 +656,13 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     project["initial_model_preferences"] = project_model_defaults(template, project)
                 with desktop_lock(config.with_suffix(".setup.lock")):
                     settings = json.loads(config.read_text(encoding="utf-8-sig"))
-                    if any(p["id"] == key or p["conversation_url"] == conversation
-                           or (config.parent / p["checkout"]).resolve() == checkout.resolve()
-                           for p in settings["projects"]):
-                        raise ValueError("Project ID, conversation and checkout must be unique.")
+                    for saved in settings["projects"]:
+                        if saved["id"] == key:
+                            raise ValueError(f"{saved['name']} is already on your dashboard. Open its existing project card.")
+                        if conversation_identity(saved["conversation_url"])[1] == conversation_id:
+                            raise ValueError(f"The open chat is already linked to {saved['name']}. Open this project's supervisor chat.")
+                        if (config.parent / saved["checkout"]).resolve() == checkout.resolve():
+                            raise ValueError(f"The selected checkout is already in use by {saved['name']}.")
                     create_repository = body.get("create_repository") is True
                     if managed or not checkout.exists() or create_repository:
                         prepare_checkout(repository, project["branch"], checkout.resolve(),
