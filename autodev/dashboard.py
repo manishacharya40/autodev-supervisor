@@ -468,11 +468,21 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     current = json.loads(config.read_bytes())
                     if any(not row.get("brief_before_start") for row in current["projects"]):
                         raise ValueError("Installation verification already uses your linked project chat.")
-                    _, identifier = conversation_identity(body["conversation_url"])
+                    if body.get("use_open_chat") is True:
+                        try:
+                            url = WindowsDesktop.discover_open_chat()
+                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                            raise ValueError("Open the test conversation in ChatGPT Classic and click Use open chat again.") from exc
+                    else:
+                        url = body.get("conversation_url")
+                        if not isinstance(url, str):
+                            raise ValueError("Enter the ChatGPT conversation link.")
+                        url = url.strip()
+                    _, identifier = conversation_identity(url)
                     if any(conversation_identity(row["conversation_url"])[1] == identifier
                            for row in current["projects"]):
                         raise ValueError("Use a separate chat for the installation checks.")
-                    first_run.link(config.parent, body.get("conversation_url"))
+                    first_run.link(config.parent, url)
                 return {"linked": True}
             if self.path == "/api/chatgpt-project":
                 try:

@@ -63,11 +63,12 @@
     <dialog id="installation-chat-dialog" aria-labelledby="installation-chat-title">
       <form class="setup-form">
         <h2 id="installation-chat-title">Link ChatGPT chat</h2>
-        <p class="meta">AutoDev uses this chat for the installation review check.</p>
+        <p class="meta">Open your test conversation in ChatGPT Classic, then select Use open chat.</p>
+        <button type="submit" id="use-open-installation-chat" formnovalidate>Use open chat</button>
         <label>ChatGPT conversation URL<input name="conversation_url" type="url" required></label>
         <p class="form-status" role="status"></p>
         <div class="controls">
-          <button type="submit">Link chat</button>
+          <button type="submit">Link by URL</button>
           <button type="button" data-close>Cancel</button>
         </div>
       </form>

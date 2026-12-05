@@ -9,8 +9,9 @@ prerequisites. The installation requires no new model subscription.
 
 1. Download the approved installer from the project's GitHub Releases page,
    check its SHA-256 with `Get-FileHash`, and run the installer.
-2. Open **AutoDev Supervisor** and select **Link ChatGPT chat**. Paste the
-   link to the ChatGPT Classic conversation used for the installation check.
+2. Open the test conversation in ChatGPT Classic. In **AutoDev Supervisor**,
+   select **Link ChatGPT chat → Use open chat**. You can also paste a private
+   conversation URL and select **Link by URL**.
 3. Review the automatic results under **Installation checks**. AutoDev runs
    an isolated OpenCode task and verifies the matching ChatGPT review receipt
    when the build includes a dedicated GitHub sandbox. It checks Telegram

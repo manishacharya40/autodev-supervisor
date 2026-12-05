@@ -123,10 +123,10 @@ function setupForm(dialog, path, transform) {
   form.addEventListener("submit", async event => {
     event.preventDefault();
     const status = form.querySelector(".form-status");
-    const submit = form.querySelector("button[type=submit]");
-    submit.disabled = true;
+    const submits = form.querySelectorAll("button[type=submit]");
+    submits.forEach(button => { button.disabled = true; });
     try {
-      await request(path, transform(Object.fromEntries(new FormData(form))));
+      await request(path, transform(Object.fromEntries(new FormData(form)), event.submitter));
       dialog.close();
       controlStatus.textContent = path === "/api/handover" ? "Handover prepared. Waiting for the new supervisor."
         : path === "/api/project-templates" ? "Template saved."
@@ -138,7 +138,7 @@ function setupForm(dialog, path, transform) {
     } catch (error) {
       status.textContent = error.message;
     } finally {
-      submit.disabled = false;
+      submits.forEach(button => { button.disabled = false; });
     }
   });
 }
@@ -146,7 +146,8 @@ function setupForm(dialog, path, transform) {
 const installationChatButton = document.querySelector("#installation-chat-settings");
 const installationChatDialog = document.querySelector("#installation-chat-dialog");
 installationChatButton.addEventListener("click", () => installationChatDialog.showModal());
-setupForm(installationChatDialog, "/api/installation-chat", data => data);
+setupForm(installationChatDialog, "/api/installation-chat", (data, submitter) =>
+  submitter?.id === "use-open-installation-chat" ? {use_open_chat:true} : data);
 
 const phoneForm = phoneAlertsDialog.querySelector("form");
 const phoneStatus = phoneForm.querySelector(".form-status");
