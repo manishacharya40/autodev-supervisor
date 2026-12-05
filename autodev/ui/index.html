@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Projects · AutoDev Supervisor</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead"><span class="mark" aria-hidden="true">A</span> AutoDev Supervisor</header>
+  <main>
+    <div class="heading">
+      <div><h1>All projects</h1><p id="count">Loading project state…</p></div>
+      <p id="updated" role="status"></p>
+    </div>
+    <nav id="global-controls" class="controls" aria-label="All project controls" hidden></nav>
+    <nav class="controls project-actions" aria-label="Project setup">
+      <button type="button" id="add-project">Add project</button>
+      <button type="button" id="export-projects">Export projects</button>
+      <button type="button" id="import-projects">Import projects</button>
+      <button type="button" id="check-setup">Check setup</button>
+      <button type="button" id="resource-settings">Resources</button>
+      <button type="button" id="phone-alert-settings">Phone alerts</button>
+      <button type="button" id="get-help">Get help</button>
+      <button type="button" id="installation-chat-settings" hidden>Link ChatGPT chat</button>
+      <input type="file" id="import-file" accept=".zip" hidden>
+    </nav>
+    <p id="control-status" role="status"></p>
+    <p id="service-status" class="meta" role="status"></p>
+    <div id="service-recovery" class="controls" hidden></div>
+    <section id="installation-verification" aria-label="Installation checks" hidden></section>
+    <div class="board" id="board" aria-label="Projects"></div>
+    <dialog id="plan-preview-dialog" aria-labelledby="plan-preview-title">
+      <div class="setup-form">
+        <h2 id="plan-preview-title">Plan preview</h2>
+        <p id="plan-preview-status" role="status"></p>
+        <ol id="plan-preview-tasks"></ol>
+        <div class="controls"><button type="button" id="close-plan-preview">Close</button></div>
+      </div>
+    </dialog>
+    <dialog id="recovery-dialog" aria-labelledby="recovery-title">
+      <div class="setup-form">
+        <h2 id="recovery-title">AutoDev help</h2>
+        <p id="recovery-advice"></p>
+        <div id="recovery-action" class="controls" hidden></div>
+        <label>Diagnostic report<textarea id="recovery-report" rows="7" readonly></textarea></label>
+        <div class="controls">
+          <button type="button" id="copy-diagnostics">Copy report</button>
+          <button type="button" id="save-diagnostics">Save report</button>
+        </div>
+        <form id="support-form" class="setup-form">
+          <label>Dedicated ChatGPT support chat URL<input name="conversation_url" type="url" required></label>
+          <p class="meta">Open this chat in ChatGPT Classic before sending. AutoDev sends the diagnostic report shown above.</p>
+          <div class="controls">
+            <button type="submit">Send report to ChatGPT</button>
+          </div>
+        </form>
+        <p id="recovery-feedback" role="status"></p>
+        <div class="controls"><button type="button" id="close-recovery">Close</button></div>
+      </div>
+    </dialog>
+    <dialog id="installation-chat-dialog" aria-labelledby="installation-chat-title">
+      <form class="setup-form">
+        <h2 id="installation-chat-title">Link ChatGPT chat</h2>
+        <p class="meta">Open your test conversation in ChatGPT Classic, then select Use open chat.</p>
+        <button type="submit" id="use-open-installation-chat" formnovalidate>Use open chat</button>
+        <label>ChatGPT conversation URL<input name="conversation_url" type="url" required></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls">
+          <button type="submit">Link by URL</button>
+          <button type="button" data-close>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="phone-alerts-dialog" aria-labelledby="phone-alerts-title">
+      <form class="setup-form">
+        <h2 id="phone-alerts-title">Phone alerts</h2>
+        <p class="meta">Get a phone alert when AutoDev needs you to take action. Check the dashboard for details.</p>
+        <label>Delivery method
+          <select name="provider">
+            <option value="telegram">Telegram (free)</option>
+            <option value="ntfy">Private ntfy topic</option>
+          </select>
+        </label>
+        <div data-telegram>
+          <p class="meta">Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">BotFather</a> using <code>/newbot</code>. Open your new bot’s private chat, tap Start, then send it the pairing message below.</p>
+          <label>Pairing message<input name="pairing_code" readonly></label>
+        </div>
+        <label data-ntfy hidden>ntfy server<input name="server" type="url"></label>
+        <label data-ntfy hidden>Private topic<input name="topic" maxlength="64"></label>
+        <label><span data-token-label>Telegram bot token</span><input name="token" type="password" autocomplete="off" maxlength="512"></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls">
+          <button type="submit">Send test alert and enable</button>
+          <button type="button" data-disable>Disable alerts</button>
+          <button type="button" data-close>Close</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="project-dialog">
+      <form id="project-form" class="setup-form">
+        <h2>Add a project</h2>
+        <p class="meta">The project stays on hold until you start it with a supervisor briefing.</p>
+        <label id="template-picker-row" hidden>Project template
+          <select name="template"><option value="">No template</option></select>
+        </label>
+        <label>Name<input name="name" required></label>
+        <label>Project ID<input name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"></label>
+        <label>Local checkout folder<input name="checkout" required></label>
+        <label>GitHub owner/repository<input name="repository" required></label>
+        <label>Development branch<input name="branch" value="development" required></label>
+        <label>ChatGPT Project setup
+          <select id="chatgpt-project-setup">
+            <option value="existing">Select an existing ChatGPT Project</option>
+            <option value="create">Create a ChatGPT Project</option>
+          </select>
+        </label>
+        <p id="chatgpt-project-help" class="meta">Open a review chat in an existing Project in ChatGPT Classic.</p>
+        <button type="button" id="detect-chatgpt-project">Use open ChatGPT Project</button>
+        <label>ChatGPT Project URL<input type="url" name="chatgpt_project_url"></label>
+        <label>ChatGPT review conversation URL<input type="url" name="conversation_url" required></label>
+        <label>Receipt repository<input name="receipt_repository" required></label>
+        <label>Receipt issue number<input type="number" name="receipt_issue" min="1" required></label>
+        <label>Verified GitHub author ID<input type="number" name="receipt_author" min="1" required></label>
+        <label>Verified GitHub app ID<input type="number" name="receipt_app" min="1" required></label>
+        <label>OpenCode executable path<input name="executable" required></label>
+        <label>Provider<input name="provider" value="opencode" required></label>
+        <label>Credential profile<input name="credential_profile" value="local-open-code" required></label>
+        <label>Approved plan JSON<textarea name="plan" rows="4" placeholder="Optional"></textarea></label>
+        <label class="check-row"><input type="checkbox" name="publish_worker_answer"> Include approved worker answers in GitHub evidence</label>
+        <label class="check-row"><input type="checkbox" name="allow_dynamic_readonly_corrections"> Allow ChatGPT to propose up to two read-only corrections per approved task</label>
+        <label class="check-row"><input type="checkbox" name="allow_dynamic_code_corrections"> Allow up to two code corrections within each task’s approved files</label>
+        <label>Project record JSON<textarea name="memory" rows="3" placeholder="Requirements, decisions and approvals"></textarea></label>
+        <label>Code publication policy JSON<textarea name="code_policy" rows="3" placeholder="Optional exact paths and approved checks"></textarea></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save project</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="save-template-dialog" aria-labelledby="save-template-title">
+      <form class="setup-form">
+        <h2 id="save-template-title">Save project template</h2>
+        <input type="hidden" name="project">
+        <label>Template name<input name="name" maxlength="80" required></label>
+        <p class="meta">Save the plan, test commands, approval rules, and model preferences. New projects use their own repository and chats.</p>
+        <p class="form-status" role="status"></p>
+        <div class="controls">
+          <button type="submit">Save template</button>
+          <button type="button" data-close>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="handover-notice" role="alertdialog" aria-labelledby="handover-notice-title" aria-describedby="handover-notice-message">
+      <div class="setup-form">
+        <h2 id="handover-notice-title"></h2>
+        <p id="handover-notice-message"></p>
+        <form method="dialog" class="controls"><button>Dismiss</button></form>
+      </div>
+    </dialog>
+    <dialog id="backup-chats-dialog">
+      <form class="setup-form">
+        <h2>Backup chats</h2>
+        <input type="hidden" name="project">
+        <p class="meta">Create and name your chats in the same ChatGPT Project. Open each chat in ChatGPT Classic, then select “Use open chat” in its slot. AutoDev uses the slots in order.</p>
+        <div id="backup-chat-slots"></div>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save backup chats</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="handover-dialog">
+      <form id="handover-form" class="setup-form">
+        <h2>Change supervisor</h2>
+        <input type="hidden" name="project">
+        <label>New conversation URL in the same ChatGPT project<input name="conversation_url" type="url" required></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Prepare handover</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="resource-dialog">
+      <form class="setup-form">
+        <h2>Worker resources</h2>
+        <label>Maximum simultaneous workers<input type="number" name="max_workers" min="1" max="16" required></label>
+        <label>Minimum free disk space, MB<input type="number" name="min_free_disk_mb" min="0" required></label>
+        <label>Minimum free memory, MB<input type="number" name="min_free_memory_mb" min="0" required></label>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save limits</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="model-dialog">
+      <form class="setup-form">
+        <h2>Worker models</h2>
+        <label>Task <select name="task" aria-label="Task"></select></label>
+        <p class="meta">Rank choices within hosted and local models. AutoDev tries eligible hosted models first. Tasks with no ranking use the project default.</p>
+        <ol class="model-ranking" aria-label="Ranked models"></ol>
+        <div class="model-picker">
+          <label>Available models <select aria-label="Available models" id="available-models"></select></label>
+          <button type="button" id="add-model">Add</button>
+        </div>
+        <label class="check-row"><input type="checkbox" name="ollama_fallback"> Allow downloaded Ollama models as fallback</label>
+        <p class="catalog-status meta" role="status"></p>
+        <p class="form-status" role="status"></p>
+        <div class="controls"><button type="submit">Save model choices</button><button type="button" data-close>Cancel</button></div>
+      </form>
+    </dialog>
+  </main>
+</body>
+</html>
