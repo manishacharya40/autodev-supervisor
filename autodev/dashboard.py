@@ -291,6 +291,38 @@ def dependency_check(settings: dict, selected: str | None) -> dict:
     return result
 
 
+def apply_plan_settings(project: dict, body: dict) -> None:
+    if "plan" in body:
+        dynamic = body.get("allow_dynamic_readonly_corrections") is True
+        code_corrections = body.get("allow_dynamic_code_corrections") is True
+        StandingPlan(body["plan"], dynamic_corrections=dynamic, code_corrections=code_corrections)
+        project.update(approved_readonly_plan=body["plan"], publish_readonly=True)
+        if dynamic:
+            project["allow_dynamic_readonly_corrections"] = True
+        if code_corrections:
+            project["allow_dynamic_code_corrections"] = True
+    if body.get("publish_worker_answer") is True:
+        project["publish_worker_answer"] = True
+    if "code_policy" in body:
+        policy = body["code_policy"]
+        if not isinstance(policy, dict) or set(policy) != {"paths", "checks"}:
+            raise ValueError("Code publication policy requires paths and checks arrays.")
+        paths, checks = policy["paths"], policy["checks"]
+        if not isinstance(paths, list) or not paths or any(
+                not isinstance(path, str) or _safe_path(path) != path
+                or ".git" in path.casefold().split("/") or path.split("/")[0] == "exchange"
+                for path in paths):
+            raise ValueError("Approve exact project file paths outside Git and the evidence folder.")
+        if not isinstance(checks, list) or any(not isinstance(command, list) or not command
+                or any(not isinstance(arg, str) or not arg for arg in command) for command in checks):
+            raise ValueError("Enter approved checks as arrays of command arguments.")
+        project.update(publish_changes=True, approved_code_paths=paths, approved_checks=checks)
+    if "memory" in body:
+        if not isinstance(body["memory"], dict):
+            raise ValueError("Project memory must be a JSON object.")
+        project["project_memory"] = body["memory"]
+
+
 def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify_installation: bool = False):
     alerts_data = phone_settings_data or config.parent
     action_token = secrets.token_urlsafe(32)
@@ -301,7 +333,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                      "/api/model-options", "/api/model-preferences", "/api/chatgpt-project", "/api/backup-chats",
                      "/api/phone-alerts", "/api/phone-alerts/disable", "/api/installation-chat",
                      "/api/diagnostics", "/api/support/send", "/api/supervisor/start", "/api/plan-preview", "/api/saved-edits",
-                     "/api/project-templates", "/api/code-preflight", "/api/run-report"}
+                     "/api/project-templates", "/api/code-preflight", "/api/run-report", "/api/load-plan"}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -350,7 +382,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     self._send(200, "application/zip", export_projects(config))
                     return
                 limit = 32768 if self.path in {"/api/projects", "/api/model-preferences", "/api/backup-chats",
-                                               "/api/phone-alerts", "/api/support/send"} else 512
+                                               "/api/phone-alerts", "/api/support/send", "/api/load-plan"} else 512
                 if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= limit:
                     raise ValueError("Invalid request")
                 body = json.loads(self.rfile.read(length))
@@ -623,35 +655,7 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                                opencode={"provider": body.get("provider", "").strip() or default_provider,
                                          "credential_profile": body.get("credential_profile", "").strip() or "local-open-code",
                                          "settings": {"opencode_executable": executable}})
-                if "plan" in body:
-                    dynamic = body.get("allow_dynamic_readonly_corrections") is True
-                    code_corrections = body.get("allow_dynamic_code_corrections") is True
-                    StandingPlan(body["plan"], dynamic_corrections=dynamic, code_corrections=code_corrections)
-                    project.update(approved_readonly_plan=body["plan"], publish_readonly=True)
-                    if dynamic:
-                        project["allow_dynamic_readonly_corrections"] = True
-                    if code_corrections:
-                        project["allow_dynamic_code_corrections"] = True
-                if body.get("publish_worker_answer") is True:
-                    project["publish_worker_answer"] = True
-                if "code_policy" in body:
-                    policy = body["code_policy"]
-                    if not isinstance(policy, dict) or set(policy) != {"paths", "checks"}:
-                        raise ValueError("Code publication policy requires paths and checks arrays.")
-                    paths, checks = policy["paths"], policy["checks"]
-                    if not isinstance(paths, list) or not paths or any(
-                            not isinstance(path, str) or _safe_path(path) != path
-                            or ".git" in path.casefold().split("/") or path.split("/")[0] == "exchange"
-                            for path in paths):
-                        raise ValueError("Approve exact project file paths outside Git and the evidence folder.")
-                    if not isinstance(checks, list) or any(not isinstance(command, list) or not command
-                            or any(not isinstance(arg, str) or not arg for arg in command) for command in checks):
-                        raise ValueError("Enter approved checks as arrays of command arguments.")
-                    project.update(publish_changes=True, approved_code_paths=paths, approved_checks=checks)
-                if "memory" in body:
-                    if not isinstance(body["memory"], dict):
-                        raise ValueError("Project memory must be a JSON object.")
-                    project["project_memory"] = body["memory"]
+                apply_plan_settings(project, body)
                 if template:
                     project["initial_model_preferences"] = project_model_defaults(template, project)
                 with desktop_lock(config.with_suffix(".setup.lock")):
@@ -698,15 +702,33 @@ def handler_for(config: Path, *, phone_settings_data: Path | None = None, verify
                     raise ValueError("Project is no longer configured.")
                 return {"report": build_report(root / "reviews.sqlite3", current, row)}
             router = ReviewRouter(root / "reviews.sqlite3")
+            if self.path == "/api/load-plan":
+                if "plan" not in body or set(body) - {"project", "plan", "code_policy", "memory",
+                                                       "publish_worker_answer", "allow_dynamic_readonly_corrections",
+                                                       "allow_dynamic_code_corrections"}:
+                    raise ValueError("Choose an AutoDev approved plan file.")
+                with desktop_lock(config.with_suffix(".setup.lock")), desktop_lock(router.lock_path):
+                    current = json.loads(config.read_text(encoding="utf-8-sig"))
+                    target = next((row for row in current["projects"] if row["id"] == key), None)
+                    if target is None or target.get("approved_readonly_plan") or not router.can_load_initial_plan(key):
+                        raise ValueError("Load the first plan while the project is waiting for its initial briefing.")
+                    apply_plan_settings(target, body)
+                    atomic_write_json(config, current)
+                return {"loaded": True}
             if self.path == "/api/supervisor/start":
                 choice = body.get("delivery_check", "")
                 if choice not in {"", "delivered", "absent"}:
                     raise ValueError("Choose the observed briefing delivery status.")
                 desktop = WindowsDesktop(lambda _: "")
-                result = router.start_with_briefing(
-                    key, lambda url: desktop.send_text(url, startup_prompt(project), require_active=True),
-                    confirmed=choice == "delivered", checked_unsent=choice == "absent",
-                )
+                with desktop_lock(config.with_suffix(".setup.lock")):
+                    current = json.loads(config.read_text(encoding="utf-8-sig"))
+                    target = next((row for row in current["projects"] if row["id"] == key), None)
+                    if target is None:
+                        raise ValueError("Project is no longer configured.")
+                    result = router.start_with_briefing(
+                        key, lambda url: desktop.send_text(url, startup_prompt(target), require_active=True),
+                        confirmed=choice == "delivered", checked_unsent=choice == "absent",
+                    )
                 return {"delivery": result.value}
             if self.path == "/api/handover/retry":
                 router.retry_handover(key)

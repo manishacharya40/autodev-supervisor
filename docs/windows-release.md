@@ -87,7 +87,9 @@ accepts a task array or an object with the plan and its permissions. Select a
 saved project template to load its plan and rules. GitHub CLI and ChatGPT
 Classic use their own sign-ins.
 
-New projects created in the dashboard wait on hold. Give the primary chat
+New projects created in the dashboard wait on hold. Select **Load approved plan**
+on the saved project to open an approved plan JSON file and preview its tasks.
+Give the primary chat
 your software requirements, leave it open in ChatGPT Classic, and choose
 **Start with briefing**. AutoDev sends the workflow and the start instruction
 before it dispatches the first approved task. Backup chats receive the

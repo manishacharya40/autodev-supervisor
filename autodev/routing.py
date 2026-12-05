@@ -821,6 +821,15 @@ class ReviewRouter:
             if row["digest"] != digest:
                 raise ValueError("The standing plan changed after it was approved")
 
+    def can_load_initial_plan(self, project_id: str) -> bool:
+        with closing(sqlite3.connect(self.database, timeout=3)) as db:
+            return db.execute("""
+                SELECT 1 FROM projects p JOIN supervisor_briefings b USING(project_id)
+                WHERE p.project_id=? AND p.paused=? AND b.state IN ('pending', 'blocked')
+                AND NOT EXISTS (SELECT 1 FROM standing_plans s WHERE s.project_id=p.project_id)
+                AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.project_id=p.project_id)
+            """, (project_id, ProjectMode.STOPPED)).fetchone() is not None
+
     def record_dispatch(self, project_id: str, state: str, *, task_id: str | None = None,
                         reason: str | None = None, retry_at: float | None = None,
                         observed_at: str | None = None, event_id: str | None = None) -> None:

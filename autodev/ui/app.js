@@ -210,16 +210,16 @@ phoneForm.addEventListener("submit", event => {
 phoneDisable.addEventListener("click", () => setPhoneAlerts(false));
 const projectPlanFields = ["plan", "code_policy", "memory", "publish_worker_answer",
   "allow_dynamic_readonly_corrections", "allow_dynamic_code_corrections"];
-setupForm(projectDialog, "/api/projects", ({plan_setup, ...data}) => {
-  if (!plan_setup.trim()) return data;
-  const parsed = JSON.parse(plan_setup);
-  if (Array.isArray(parsed)) return {...data, plan:parsed};
+function parseProjectPlan(text) {
+  const parsed = JSON.parse(text);
+  if (Array.isArray(parsed)) return {plan:parsed};
   if (!parsed || typeof parsed !== "object" || Object.keys(parsed).some(field => !projectPlanFields.includes(field))) {
     throw new Error("Enter an AutoDev task list or a plan with approved permissions.");
   }
-  Object.assign(data, parsed);
-  return data;
-});
+  return parsed;
+}
+setupForm(projectDialog, "/api/projects", ({plan_setup, ...data}) =>
+  ({...data, ...(plan_setup.trim() ? parseProjectPlan(plan_setup) : {})}));
 setupForm(saveTemplateDialog, "/api/project-templates", data => ({...data, operation:"save"}));
 
 const templatePicker = projectForm.elements.template;
@@ -587,6 +587,24 @@ async function openPlanPreview(project) {
 
 document.querySelector("#close-plan-preview").addEventListener("click", () => planPreviewDialog.close());
 
+const planFile = document.querySelector("#load-plan-file");
+let planFileProject;
+planFile.addEventListener("change", async () => {
+  const file = planFile.files[0];
+  const project = planFileProject;
+  planFile.value = "";
+  if (!file || !project) return;
+  try {
+    if (file.size > 32000) throw new Error("Choose an approved plan JSON file under 32 KB.");
+    await request("/api/load-plan", {project:project.id, ...parseProjectPlan(await file.text())});
+    controlStatus.textContent = "Plan loaded. The project is on hold.";
+    await refresh();
+    await openPlanPreview(project);
+  } catch (error) {
+    controlStatus.textContent = error.message;
+  }
+});
+
 async function startSupervisor(project, deliveryCheck) {
   if (startingBriefings.has(project.id)) return;
   startingBriefings.add(project.id);
@@ -751,6 +769,14 @@ function renderProject(project, open) {
       preview.type = "button";
       preview.addEventListener("click", () => openPlanPreview(project));
       actions.append(preview);
+    } else if (briefing && briefing.state !== "uncertain") {
+      const load = node("button", "Load approved plan");
+      load.type = "button";
+      load.addEventListener("click", () => {
+        planFileProject = project;
+        planFile.click();
+      });
+      actions.append(load);
     }
     if (notice) {
       const instructions = node("button", "Handover instructions");
