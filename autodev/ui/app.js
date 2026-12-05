@@ -34,6 +34,8 @@ const saveDiagnostics = document.querySelector("#save-diagnostics");
 const planPreviewDialog = document.querySelector("#plan-preview-dialog");
 const planPreviewTasks = document.querySelector("#plan-preview-tasks");
 const planPreviewStatus = document.querySelector("#plan-preview-status");
+const approveChatPlan = document.querySelector("#approve-chat-plan");
+const requestingChatPlans = new Set();
 let openDiagnostic = null;
 let latestServiceIssue = null;
 
@@ -528,17 +530,52 @@ function waitingStatus(project) {
   return null;
 }
 
-async function openPlanPreview(project) {
+async function requestChatPlan(project, button, checked_unsent = false) {
+  requestingChatPlans.add(project.id);
+  button.disabled = true;
+  try {
+    await request("/api/chat-plan", {project:project.id, operation:"request", checked_unsent});
+  } catch (error) {
+    controlStatus.textContent = error.message;
+  } finally {
+    requestingChatPlans.delete(project.id);
+    button.disabled = false;
+    await refresh();
+  }
+}
+
+async function openPlanPreview(project, draft = false) {
   planPreviewTasks.replaceChildren();
-  planPreviewStatus.textContent = "Loading approved tasks…";
+  planPreviewStatus.textContent = "Loading tasks…";
+  approveChatPlan.hidden = true;
+  approveChatPlan.onclick = null;
   planPreviewDialog.showModal();
   const requestId = Symbol();
   planPreviewDialog.requestId = requestId;
   try {
-    const response = await request("/api/plan-preview", {project:project.id});
-    const {tasks} = await response.json();
+    const response = draft
+      ? await request("/api/chat-plan", {project:project.id, operation:"preview"})
+      : await request("/api/plan-preview", {project:project.id});
+    const {tasks, request_id} = await response.json();
     if (planPreviewDialog.requestId !== requestId) return;
-    planPreviewStatus.textContent = tasks.length ? "" : "This project has no standing plan.";
+    planPreviewStatus.textContent = draft ? "Review the tasks and permissions returned by your linked chat."
+      : tasks.length ? "" : "This project has no standing plan.";
+    if (draft) {
+      approveChatPlan.hidden = false;
+      approveChatPlan.disabled = false;
+      approveChatPlan.onclick = async () => {
+        approveChatPlan.disabled = true;
+        try {
+          await request("/api/chat-plan", {project:project.id, operation:"approve", request_id});
+          planPreviewDialog.close();
+          controlStatus.textContent = "Plan approved. The project is on hold until you start it.";
+          await refresh();
+        } catch (error) {
+          planPreviewStatus.textContent = error.message;
+          approveChatPlan.disabled = false;
+        }
+      };
+    }
     for (const task of tasks) {
       const item = node("li");
       item.append(node("h3", task.id), node("p", task.objective));
@@ -550,7 +587,7 @@ async function openPlanPreview(project) {
         criteria.append(...task.criteria.map(value => node("li", value)));
         item.append(node("p", "Acceptance criteria"), criteria);
       }
-      if (task.paths.length) {
+      if (!draft && task.paths.length) {
         const controls = node("div", null, "controls");
         const check = node("button", "Check code task");
         check.type = "button";
@@ -678,7 +715,20 @@ function renderProject(project, open) {
     : receiptOverdue ? ["Review receipt overdue", "error"]
     : (supervisorLabels[review?.state] ?? ["No review recorded", ""]);
   supervisor.append(badge(supervisorState));
-  if (briefing) {
+  const chatPlan = project.chat_plan;
+  const planMessage = {
+    sending: "Checking whether the setup message reached the linked chat.",
+    submitted: "Asked the linked chat for its plan. If ChatGPT asks for GitHub permission, allow the plan comment.",
+    uncertain: "Check the linked chat for the AutoDev setup message. AutoDev is watching for the plan.",
+    blocked: "Open the linked chat in ChatGPT Classic to retry the setup message.",
+    github_unavailable: "AutoDev could not verify GitHub access for the plan request. Check the connection and retry.",
+    private_issue_needed: "Automatic plan transfer needs a private GitHub review issue.",
+    unavailable: "The linked chat needs more information. Reply in that chat and AutoDev will watch for the draft.",
+    invalid: "The linked chat returned a plan AutoDev could not read. You can request it again.",
+    draft: "The linked chat returned a plan. Review it before starting.",
+  }[chatPlan];
+  if (briefing && !project.plan.length && planMessage) supervisor.append(node("p", planMessage, "meta"));
+  if (briefing && (project.plan.length || !planMessage)) {
     const guidance = briefing.state === "uncertain"
       ? "Check the primary chat for the start message. Confirm if you see it, or retry after checking that it is absent."
       : "Open the primary chat in ChatGPT Classic. Start with briefing will release the hold and explain the workflow.";
@@ -725,10 +775,11 @@ function renderProject(project, open) {
     const available = state.mode === "stopped" ? [["start", "Start"]]
       : [[state.mode === "paused" ? "resume" : "pause", state.mode === "paused" ? "Resume" : "Pause"],
          ["stop", "Stop"]];
-    if (briefing) {
+    if (briefing && (briefing.state === "uncertain" || project.plan.length
+        || !["sending", "submitted", "uncertain", "draft"].includes(chatPlan))) {
       const uncertain = briefing.state === "uncertain";
       const choices = uncertain ? [["delivered", "Confirm briefing delivered"], ["absent", "Retry after checking"]]
-        : [["", "Start with briefing"]];
+        : [["", project.plan.length && chatPlan === "draft" ? "Start project" : "Start with briefing"]];
       for (const [choice, label] of choices) {
         const button = node("button", label);
         button.type = "button";
@@ -741,7 +792,7 @@ function renderProject(project, open) {
         });
         actions.append(button);
       }
-    } else {
+    } else if (!briefing) {
       renderControls(actions, available, project.id);
     }
     const handoverButton = node("button", awaitingHandover && handover.delivery === "blocked" ?
@@ -770,13 +821,27 @@ function renderProject(project, open) {
       preview.addEventListener("click", () => openPlanPreview(project));
       actions.append(preview);
     } else if (briefing && briefing.state !== "uncertain") {
-      const load = node("button", "Load approved plan");
-      load.type = "button";
-      load.addEventListener("click", () => {
-        planFileProject = project;
-        planFile.click();
-      });
-      actions.append(load);
+      if (chatPlan === "draft") {
+        const preview = node("button", "Review plan from chat");
+        preview.type = "button";
+        preview.addEventListener("click", () => openPlanPreview(project, true));
+        actions.append(preview);
+      } else if (["sending", "uncertain"].includes(chatPlan)) {
+        const retry = node("button", "Retry after checking chat");
+        retry.type = "button";
+        retry.disabled = requestingChatPlans.has(project.id);
+        retry.addEventListener("click", () => {
+          if (window.confirm("Have you checked that the AutoDev setup message is absent from the linked chat?"))
+            requestChatPlan(project, retry, true);
+        });
+        actions.append(retry);
+      } else if (!["submitted", "unavailable", "private_issue_needed"].includes(chatPlan)) {
+        const getPlan = node("button", chatPlan ? "Retry plan request" : "Get plan from chat");
+        getPlan.type = "button";
+        getPlan.disabled = requestingChatPlans.has(project.id);
+        getPlan.addEventListener("click", () => requestChatPlan(project, getPlan));
+        actions.append(getPlan);
+      }
     }
     if (notice) {
       const instructions = node("button", "Handover instructions");
@@ -847,6 +912,15 @@ function renderProject(project, open) {
   details.open = open.has(project.id);
   details.append(node("summary", "Details"));
   const reportControls = node("div", null, "controls");
+  if (briefing && briefing.state !== "uncertain" && !project.plan.length) {
+    const load = node("button", "Load approved plan file");
+    load.type = "button";
+    load.addEventListener("click", () => {
+      planFileProject = project;
+      planFile.click();
+    });
+    reportControls.append(load);
+  }
   const report = node("button", "Download run report");
   report.type = "button";
   reportControls.append(report);

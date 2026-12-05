@@ -15,7 +15,8 @@ from urllib.request import ProxyHandler, build_opener
 import webbrowser
 
 from . import first_run, phone_alerts
-from .dashboard import handler_for, snapshot
+from .dashboard import handler_for, poll_chat_plans, snapshot
+from .github import GitHubReader
 from .model_failover import atomic_write_json, read_json, utc_now
 from .pilot import Pilot
 from .routing import ReviewRouter, desktop_lock
@@ -114,11 +115,22 @@ def run(data: Path, *, open_browser: bool = True, phone_settings_data: Path | No
                                                      phone_settings_data=phone_settings_data), stop),
                         kwargs={"settings_data": phone_settings_data},
                         name="autodev-phone-alerts")
+        def receive_chat_plans():
+            gh = GitHubReader()
+            while not stop.wait(15):
+                try:
+                    poll_chat_plans(config, gh)
+                except (OSError, ValueError, KeyError, sqlite3.Error):
+                    # The next scan can recover from a configuration update or busy database.
+                    continue
+
+        plans = Thread(target=receive_chat_plans, name="autodev-chat-plans", daemon=True)
         with ThreadingHTTPServer(("127.0.0.1", 0),
                                  handler_for(config, phone_settings_data=phone_settings_data,
                                              verify_installation=verify_installation)) as server:
             supervisor.start()
             alerts.start()
+            plans.start()
             url = f"http://127.0.0.1:{server.server_port}"
             print(f"AutoDev is running at {url}", flush=True)
             if open_browser:

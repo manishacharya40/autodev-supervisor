@@ -13,7 +13,7 @@ WORKFLOW = (
 )
 
 
-def startup_prompt(project: dict) -> str:
+def startup_prompt(project: dict, *, setup_delivered: bool = False) -> str:
     plan = project.get("approved_readonly_plan") or []
     next_step = (f"AutoDev will dispatch the first approved task, {plan[0]['task_id']}, after this message. "
                  "Wait for its review request before judging or posting a receipt."
@@ -24,5 +24,5 @@ def startup_prompt(project: dict) -> str:
         "This releases the project's initial hold and activates you as the primary supervisor. "
         "Use the software requirements already supplied by the owner in this chat. "
         "Acknowledge this briefing in the conversation only.\n\n"
-        f"{WORKFLOW}{next_step}"
+        f"{'' if setup_delivered else WORKFLOW}{next_step}"
     )
